@@ -1,0 +1,50 @@
+agentkit — attribution notices
+==============================
+
+agentkit was written from scratch against its own contract
+(CONTRACT.md). Selected patterns were adapted from the following
+open-source project, in line with the project's "copy, don't
+import" rule: agentkit does not depend on pi-go in any form (no
+entry in go.mod, not even pimodels).
+
+pi-go
+-----
+Copyright (c) Dmytro Rashko (dimetron) and contributors
+Project: https://github.com/dimetron/pi-go
+License: MIT
+
+Patterns adapted from pi-go (ideas and structure, re-implemented
+in agentkit's own code):
+  - the per-call model resolution approach (resolve the provider
+    for the role at call time, never captured at build time),
+  - tool-output compaction (per-type caps, middle truncation with
+    an explicit marker, repeated-line dedupe),
+  - the subagent type roster and markdown definition shape
+    (frontmatter + body as instruction).
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person
+obtaining a copy of this software and associated documentation
+files (the "Software"), to deal in the Software without
+restriction, including without limitation the rights to use, copy,
+modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+
+Other foundations (used as libraries, see go.mod):
+  - Google ADK Go (Apache-2.0)
+  - alis-build/adk-launchers-go (AG-UI transport)
+  - Model Context Protocol Go SDK

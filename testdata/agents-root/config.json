@@ -1,0 +1,12 @@
+{
+  "providers": [
+    { "name": "stub", "baseUrl": "http://127.0.0.1:9", "protocol": "chat-completions", "contextWindow": 100000 }
+  ],
+  "roles": {
+    "default": { "provider": "stub", "model": "stub-default" },
+    "smol":    { "provider": "stub", "model": "stub-smol" },
+    "slow":    { "provider": "stub", "model": "stub-slow" },
+    "plan":    { "provider": "stub", "model": "stub-plan" },
+    "commit":  { "provider": "stub", "model": "stub-commit" }
+  }
+}
