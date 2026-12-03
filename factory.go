@@ -290,7 +290,7 @@ func (k *Kit) buildAgent(ctx context.Context, def *AgentDef, skills []Skill, sub
 	a, err := llmagent.New(llmagent.Config{
 		Name:                 def.Name,
 		Description:          def.Description,
-		Model:                &resolvingModel{kit: k, role: def.ModelRole},
+		Model:                &resolvingModel{kit: k, role: def.ModelRole, main: true},
 		Instruction:          instruction,
 		Toolsets:             toolsets,
 		BeforeAgentCallbacks: k.beforeTurnCallbacks(),

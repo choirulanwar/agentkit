@@ -5,14 +5,98 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"strings"
 	"time"
 
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/genai"
 )
 
 // ErrBudgetExceeded is returned (wrapped) when a hard token budget
 // of Bab 8.7 stops a run. Check with errors.Is.
 var ErrBudgetExceeded = errors.New("agentkit: token budget exceeded")
+
+// modelOverrideContextKey carries a per-run model override from
+// the transport (X-Agentkit-Model header, Bab 7.5) down to the main
+// agent's model resolution. The value lives only in the run's
+// context, so it can never leak into another run.
+type modelOverrideContextKey struct{}
+
+// withModelOverride returns a context carrying a per-run model
+// override (empty = no override).
+func withModelOverride(ctx context.Context, model string) context.Context {
+	if model == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, modelOverrideContextKey{}, model)
+}
+
+// modelOverrideFromContext extracts the per-run model override
+// stored by withModelOverride ("" when absent).
+func modelOverrideFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(modelOverrideContextKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+// reasoningOverrideContextKey carries a per-run reasoning level
+// from the transport (X-Agentkit-Reasoning header, Bab 7.5) down
+// to the main agent's model call, alongside the model override.
+type reasoningOverrideContextKey struct{}
+
+// withReasoningOverride returns a context carrying a per-run
+// reasoning level (empty = no override).
+func withReasoningOverride(ctx context.Context, level string) context.Context {
+	if level == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, reasoningOverrideContextKey{}, level)
+}
+
+// reasoningOverrideFromContext extracts the per-run reasoning
+// level stored by withReasoningOverride ("" when absent).
+func reasoningOverrideFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(reasoningOverrideContextKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+// ReasoningLevels are the per-run reasoning levels the transport
+// accepts (Bab 7.5). They map onto the OpenAI reasoning_effort the
+// ADK OpenAI model derives from genai's ThinkingConfig: off sends
+// effort "none" (a zero thinking budget), the rest send their own
+// name. An absent override sends no reasoning parameter at all and
+// the provider's default applies.
+var ReasoningLevels = []string{"off", "minimal", "low", "medium", "high"}
+
+// thinkingConfigForLevel maps one ReasoningLevels entry onto the
+// genai ThinkingConfig the ADK model layer translates into a
+// reasoning_effort parameter. Unknown levels are an error.
+func thinkingConfigForLevel(level string) (*genai.ThinkingConfig, error) {
+	switch level {
+	case "off":
+		zero := int32(0)
+		return &genai.ThinkingConfig{ThinkingBudget: &zero}, nil
+	case "minimal":
+		return &genai.ThinkingConfig{ThinkingLevel: genai.ThinkingLevelMinimal}, nil
+	case "low":
+		return &genai.ThinkingConfig{ThinkingLevel: genai.ThinkingLevelLow}, nil
+	case "medium":
+		return &genai.ThinkingConfig{ThinkingLevel: genai.ThinkingLevelMedium}, nil
+	case "high":
+		return &genai.ThinkingConfig{ThinkingLevel: genai.ThinkingLevelHigh}, nil
+	default:
+		return nil, fmt.Errorf("agentkit: unknown reasoning level %q (want one of %s)", level, strings.Join(ReasoningLevels, "|"))
+	}
+}
 
 // resolvingModel is the model.LLM every assembled agent carries: it
 // resolves its role to a concrete provider model on every call
@@ -21,6 +105,10 @@ var ErrBudgetExceeded = errors.New("agentkit: token budget exceeded")
 type resolvingModel struct {
 	kit  *Kit
 	role string
+	// main marks the root agent's model: only it honors a per-run
+	// model override from the context. Subagent models are built
+	// with main=false and always resolve from config.
+	main bool
 }
 
 func (m *resolvingModel) Name() string { return "agentkit-role/" + m.role }
@@ -37,7 +125,11 @@ func (k *Kit) runStateFor(ctx context.Context) *runState {
 
 func (m *resolvingModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
-		resolved, err := m.kit.resolveRole(ctx, m.role)
+		override := ""
+		if m.main {
+			override = modelOverrideFromContext(ctx)
+		}
+		resolved, err := m.kit.resolveRoleModel(ctx, m.role, override)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -50,6 +142,25 @@ func (m *resolvingModel) GenerateContent(ctx context.Context, req *model.LLMRequ
 		innerReq := *req
 		if resolved.ModelName != "" {
 			innerReq.Model = resolved.ModelName
+		}
+		// Per-run reasoning override (Bab 7.5, main agent only):
+		// stamp the level onto a copy of the request config; the
+		// ADK OpenAI model turns it into reasoning_effort on the
+		// wire. No override = config untouched = nothing sent.
+		if m.main {
+			if level := reasoningOverrideFromContext(ctx); level != "" {
+				tc, terr := thinkingConfigForLevel(level)
+				if terr != nil {
+					yield(nil, terr)
+					return
+				}
+				cfg := genai.GenerateContentConfig{}
+				if innerReq.Config != nil {
+					cfg = *innerReq.Config
+				}
+				cfg.ThinkingConfig = tc
+				innerReq.Config = &cfg
+			}
 		}
 		rs := m.kit.runStateFor(ctx)
 		if rs != nil {

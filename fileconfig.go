@@ -19,6 +19,26 @@ type Provider struct {
 	// ContextWindow optionally declares the model's context window in
 	// tokens; used by autocompact (Bab 5). Default 128000.
 	ContextWindow int `json:"contextWindow"`
+	// Models optionally declares the provider's explicit model list.
+	// When non-empty, a per-run model override (X-Agentkit-Model)
+	// naming a model outside this list fails the run; when empty,
+	// any model name is accepted and the provider itself reports
+	// unknown models.
+	Models []string `json:"models,omitempty"`
+}
+
+// HasModel reports whether name is in the provider's declared
+// model list. A provider with no declared list accepts every name.
+func (p Provider) HasModel(name string) bool {
+	if len(p.Models) == 0 {
+		return true
+	}
+	for _, m := range p.Models {
+		if m == name {
+			return true
+		}
+	}
+	return false
 }
 
 // APIKeyResolved returns the provider's API key, preferring the

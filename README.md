@@ -43,3 +43,25 @@ mux.Handle("/agui/", kit.Handler()) // mount ke webserver existing milik host
 agent, ok := kit.Agent("worker")    // atau jalan headless tanpa HTTP
 _ = agent
 ```
+
+## Header host di endpoint AG-UI (Bab 7)
+
+Handler tidak melakukan auth; host meneruskan konteks pemanggil lewat
+header pada request `run_sse`:
+
+- `X-Agentkit-Agent: <nama>` — memilih agent (default: agent pertama).
+- `X-Agentkit-Scope: <scope>` — scope pemanggil; di-hash menjadi user ID
+  sesi `(agent, scopeHash, threadID)`.
+- `X-Agentkit-Model: <model>` — override model per run (Bab 7.5): agent
+  utama memakai model ini pada provider yang dikonfigurasi untuk role-nya,
+  menggantikan model role di `config.json`. Jika provider mendeklarasikan
+  `models` di `config.json`, nama di luar daftar itu menggagalkan run.
+  Header absen = model dari config.
+- `X-Agentkit-Reasoning: <level>` — level reasoning per run (Bab 7.5):
+  `off|minimal|low|medium|high`, diterjemahkan menjadi `reasoning_effort`
+  pada request provider (`off` = effort `none`). Header absen = parameter
+  reasoning tidak dikirim sama sekali (default provider berlaku).
+
+Kedua override hanya berlaku untuk agent utama pada run itu saja —
+tidak pernah disimpan, tidak bocor ke run berikutnya, dan tidak
+mengubah resolusi role untuk subagent/kompaksi.

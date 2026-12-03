@@ -28,6 +28,17 @@ const DefaultContextWindow = 128000
 // configured and no LLMFactory), the returned LLM is nil and the
 // caller decides how to surface that.
 func (k *Kit) resolveRole(ctx context.Context, role string) (*ResolvedModel, error) {
+	return k.resolveRoleModel(ctx, role, "")
+}
+
+// resolveRoleModel is resolveRole with a per-run model override:
+// when modelOverride is non-empty it replaces the role's configured
+// model name while keeping the role's provider. A provider that
+// declares an explicit model list rejects an override outside the
+// list. Only the main agent's model resolution passes an override
+// (see resolvingModel); role-based resolutions (subagents,
+// compaction, commit messages) always pass "".
+func (k *Kit) resolveRoleModel(ctx context.Context, role, modelOverride string) (*ResolvedModel, error) {
 	if role == "" {
 		role = "default"
 	}
@@ -42,11 +53,15 @@ func (k *Kit) resolveRole(ctx context.Context, role string) (*ResolvedModel, err
 		// still gets a say (empty provider, role as model name);
 		// without one there is simply no model.
 		if k.cfg.LLMFactory != nil {
-			llm, err := k.cfg.LLMFactory(ctx, Provider{}, role)
+			modelName := role
+			if modelOverride != "" {
+				modelName = modelOverride
+			}
+			llm, err := k.cfg.LLMFactory(ctx, Provider{}, modelName)
 			if err != nil {
 				return nil, err
 			}
-			return &ResolvedModel{LLM: llm, ModelName: role}, nil
+			return &ResolvedModel{LLM: llm, ModelName: modelName}, nil
 		}
 		return &ResolvedModel{}, nil
 	}
@@ -54,18 +69,25 @@ func (k *Kit) resolveRole(ctx context.Context, role string) (*ResolvedModel, err
 	if !ok {
 		return nil, fmt.Errorf("agentkit: role %q names unknown provider %q", role, ref.Provider)
 	}
+	modelName := ref.Model
+	if modelOverride != "" {
+		if !provider.HasModel(modelOverride) {
+			return nil, fmt.Errorf("agentkit: model %q is not in provider %q's configured model list", modelOverride, provider.Name)
+		}
+		modelName = modelOverride
+	}
 	if k.cfg.LLMFactory != nil {
-		llm, err := k.cfg.LLMFactory(ctx, provider, ref.Model)
+		llm, err := k.cfg.LLMFactory(ctx, provider, modelName)
 		if err != nil {
 			return nil, err
 		}
-		return &ResolvedModel{LLM: llm, ProviderName: provider.Name, ModelName: ref.Model, ContextWindow: provider.ContextWindow}, nil
+		return &ResolvedModel{LLM: llm, ProviderName: provider.Name, ModelName: modelName, ContextWindow: provider.ContextWindow}, nil
 	}
-	llm, err := newProviderModel(ctx, provider, ref.Model)
+	llm, err := newProviderModel(ctx, provider, modelName)
 	if err != nil {
 		return nil, err
 	}
-	return &ResolvedModel{LLM: llm, ProviderName: provider.Name, ModelName: ref.Model, ContextWindow: provider.ContextWindow}, nil
+	return &ResolvedModel{LLM: llm, ProviderName: provider.Name, ModelName: modelName, ContextWindow: provider.ContextWindow}, nil
 }
 
 // newProviderModel builds the ADK model for one provider. The

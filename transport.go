@@ -34,8 +34,6 @@ import (
 var (
 	transportMu        sync.Mutex
 	registeredPrefixes = map[string]bool{}
-	transportSetupErr  error
-	transportSetupDone bool
 )
 
 // scopeHeader is the header a host uses to forward the caller's
@@ -44,6 +42,18 @@ const scopeHeader = "X-Agentkit-Scope"
 
 // agentHeader selects the agent for a request (Bab 7.1).
 const agentHeader = "X-Agentkit-Agent"
+
+// modelHeader carries an optional per-run model override (Bab 7.5):
+// the host's proxy sets it to a model name and the run's main agent
+// resolves that model on the agent's configured provider instead of
+// the role's configured model. Absent or empty = config behavior.
+const modelHeader = "X-Agentkit-Model"
+
+// reasoningHeader carries an optional per-run reasoning level
+// (Bab 7.5): one of ReasoningLevels. The main agent's model call
+// turns it into the provider's reasoning_effort parameter. Absent
+// or empty = no reasoning parameter is sent (provider default).
+const reasoningHeader = "X-Agentkit-Reasoning"
 
 // aguiPrefix is the internal alis path prefix for one agent.
 func aguiPrefix(agentName string) string { return "/agentkit-" + agentName }
@@ -62,6 +72,15 @@ func (s scopeInterceptor) Before(ctx context.Context, callCtx *agui.CallContext,
 	}
 	callCtx.User.Name = ScopeHash(scope)
 	callCtx.User.Authenticated = true
+	// Per-run model + reasoning overrides (Bab 7.5): they ride the
+	// run's context down to the main agent's model call; neither is
+	// persisted, so neither can leak into a later run.
+	if model := httpRequest.Header.Get(modelHeader); model != "" {
+		ctx = withModelOverride(ctx, model)
+	}
+	if level := httpRequest.Header.Get(reasoningHeader); level != "" {
+		ctx = withReasoningOverride(ctx, level)
+	}
 	return ctx, nil
 }
 
@@ -140,14 +159,12 @@ func (k *Kit) Handler() http.Handler {
 }
 
 // setupTransport registers one alis agui launcher per agent on the
-// process-global alis mux (once per prefix per process).
+// process-global alis mux (once per prefix per process: the first
+// Kit to serve an agent name owns its routes; a later Kit can still
+// register prefixes nobody claimed yet).
 func (k *Kit) setupTransport() error {
 	transportMu.Lock()
 	defer transportMu.Unlock()
-	if transportSetupDone {
-		return transportSetupErr
-	}
-	transportSetupDone = true
 	for _, info := range k.Agents() {
 		prefix := aguiPrefix(info.Name)
 		if registeredPrefixes[prefix] {
@@ -162,21 +179,18 @@ func (k *Kit) setupTransport() error {
 			// Spanner. Threads are agentkit's own JSONL store.
 		)
 		if _, err := sub.Parse([]string{"--path_prefix=" + prefix}); err != nil {
-			transportSetupErr = fmt.Errorf("agentkit: parse agui flags for %q: %w", info.Name, err)
-			return transportSetupErr
+			return fmt.Errorf("agentkit: parse agui flags for %q: %w", info.Name, err)
 		}
 		hr, ok := sub.(launchersweb.HostRouteSetup)
 		if !ok {
-			transportSetupErr = fmt.Errorf("agentkit: agui launcher does not expose host routes")
-			return transportSetupErr
+			return fmt.Errorf("agentkit: agui launcher does not expose host routes")
 		}
 		cfg := &launcher.Config{
 			AgentLoader:    &agentLoader{kit: k, name: info.Name},
 			SessionService: k.store,
 		}
 		if err := hr.SetupHostRoutes(cfg); err != nil {
-			transportSetupErr = fmt.Errorf("agentkit: setup agui routes for %q: %w", info.Name, err)
-			return transportSetupErr
+			return fmt.Errorf("agentkit: setup agui routes for %q: %w", info.Name, err)
 		}
 		registeredPrefixes[prefix] = true
 	}
