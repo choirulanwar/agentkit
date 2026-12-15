@@ -109,7 +109,9 @@ Yang baru:
   adalah keputusan host.
 - **Package `schedule/`** — definisi routine cron 5-field (parser
   sendiri, tanpa dependensi baru; list/range/step/nama bulan-hari,
-  semantik OR dom/dow standar), `Next()`, interface `Store`, dan
+  semantik OR dom/dow standar) dan jadwal sekali jalan (`RunAt`,
+  v0.2.2: firing sekali saat waktunya tiba, lalu engine
+  menonaktifkannya), `Next()`, interface `Store`, dan
   `Engine.Tick(ctx, now)` yang menjalankan jadwal jatuh tempo lewat
   callback host. Host yang menjalankan ticker. Firing yang terlewat
   selama downtime di-coalesce jadi satu firing untuk slot terakhir.

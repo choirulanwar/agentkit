@@ -26,8 +26,13 @@ type Schedule struct {
 	// OwnerScope is the host scope that owns the schedule.
 	OwnerScope string `json:"ownerScope,omitempty"`
 	// Cron is a 5-field cron expression: minute hour day-of-month
-	// month day-of-week. See ParseCron for the grammar.
-	Cron string `json:"cron"`
+	// month day-of-week. See ParseCron for the grammar. Empty when
+	// RunAt is set (a one-shot schedule).
+	Cron string `json:"cron,omitempty"`
+	// RunAt, when non-zero, makes this a one-shot schedule: it
+	// fires once at RunAt (coalesced to that time after downtime),
+	// then the engine disables it. Cron is ignored.
+	RunAt time.Time `json:"runAt,omitempty"`
 	// Target and Payload are opaque to this package; the host's
 	// run callback interprets them.
 	Target  string `json:"target,omitempty"`
@@ -41,8 +46,16 @@ type Schedule struct {
 }
 
 // Next returns the first fire time strictly after from, in from's
-// location. It errors on an invalid cron expression.
+// location. It errors on an invalid cron expression. A one-shot
+// schedule returns its RunAt when that is still ahead of from and
+// it has not fired yet; otherwise the zero Time.
 func (s Schedule) Next(from time.Time) (time.Time, error) {
+	if !s.RunAt.IsZero() {
+		if s.LastRunAt.IsZero() && s.RunAt.After(from) {
+			return s.RunAt, nil
+		}
+		return time.Time{}, nil
+	}
 	c, err := ParseCron(s.Cron)
 	if err != nil {
 		return time.Time{}, err
@@ -276,6 +289,9 @@ type Engine struct {
 //     persisted via Store.Update before the callback runs, so a
 //     crashing callback cannot cause a refire loop; a callback
 //     error is reported but the firing still counts as accounted.
+//   - A one-shot schedule (RunAt set) fires once when RunAt is
+//     reached, however late, and is persisted disabled with
+//     LastRunAt = RunAt before the callback runs.
 //   - One schedule's error does not stop the others; Tick returns
 //     the first error after processing all due schedules.
 func (e *Engine) Tick(ctx context.Context, now time.Time) (int, error) {
@@ -292,6 +308,25 @@ func (e *Engine) Tick(ctx context.Context, now time.Time) (int, error) {
 	var firstErr error
 	for _, s := range schedules {
 		if !s.Enabled {
+			continue
+		}
+		if !s.RunAt.IsZero() {
+			if !s.LastRunAt.IsZero() || s.RunAt.After(now) {
+				continue
+			}
+			due := s.RunAt
+			s.LastRunAt = due
+			s.Enabled = false
+			if err := e.Store.Update(ctx, s); err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("schedule %q: persist LastRunAt: %w", s.ID, err)
+				}
+				continue
+			}
+			fired++
+			if err := e.Run(ctx, s, due); err != nil && firstErr == nil {
+				firstErr = fmt.Errorf("schedule %q run: %w", s.ID, err)
+			}
 			continue
 		}
 		cron, err := ParseCron(s.Cron)

@@ -123,3 +123,44 @@ func TestEngineTickCallbackErrorStillAccounts(t *testing.T) {
 		t.Fatalf("refire after error: fired=%d err=%v", fired, err)
 	}
 }
+
+func TestEngineTickOneShot(t *testing.T) {
+	store := schedule.NewMemoryStore()
+	runAt := time.Date(2026, 12, 16, 10, 5, 0, 0, time.UTC)
+	store.Put(schedule.Schedule{
+		ID: "once", RunAt: runAt, Target: "agent-1", Payload: "ping",
+		Enabled: true, CreatedAt: runAt.Add(-5 * time.Minute),
+	})
+	var runs []time.Time
+	eng := &schedule.Engine{Store: store, Run: func(ctx context.Context, s schedule.Schedule, at time.Time) error {
+		runs = append(runs, at)
+		return nil
+	}}
+	// Before RunAt: nothing fires.
+	fired, err := eng.Tick(context.Background(), runAt.Add(-time.Second))
+	if err != nil || fired != 0 {
+		t.Fatalf("early tick fired=%d err=%v", fired, err)
+	}
+	// Long after RunAt (downtime): fires exactly once, for RunAt.
+	fired, err = eng.Tick(context.Background(), runAt.Add(2*time.Hour))
+	if err != nil || fired != 1 || len(runs) != 1 || !runs[0].Equal(runAt) {
+		t.Fatalf("due tick fired=%d runs=%v err=%v", fired, runs, err)
+	}
+	// Persisted disabled + accounted: never refires.
+	all, _ := store.List(context.Background())
+	if len(all) != 1 || all[0].Enabled || !all[0].LastRunAt.Equal(runAt) {
+		t.Fatalf("persisted one-shot = %+v", all)
+	}
+	fired, err = eng.Tick(context.Background(), runAt.Add(3*time.Hour))
+	if err != nil || fired != 0 {
+		t.Fatalf("refire tick fired=%d err=%v", fired, err)
+	}
+	// Next() agrees: ahead before firing, zero after.
+	fresh := schedule.Schedule{RunAt: runAt}
+	if next, err := fresh.Next(runAt.Add(-time.Minute)); err != nil || !next.Equal(runAt) {
+		t.Fatalf("Next before = %v err=%v", next, err)
+	}
+	if next, err := all[0].Next(runAt.Add(-time.Minute)); err != nil || !next.IsZero() {
+		t.Fatalf("Next after firing = %v err=%v", next, err)
+	}
+}

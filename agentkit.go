@@ -28,7 +28,7 @@ import (
 )
 
 // Version is the agentkit module version (semver, Bab 11).
-const Version = "0.2.1"
+const Version = "0.2.2"
 
 // Config configures one Kit. The zero value is usable: Root defaults
 // to ~/.agents and the session store defaults to JSONL files under
