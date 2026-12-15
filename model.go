@@ -105,6 +105,10 @@ func thinkingConfigForLevel(level string) (*genai.ThinkingConfig, error) {
 type resolvingModel struct {
 	kit  *Kit
 	role string
+	// fixedModel pins a concrete model name on the role's provider
+	// (AgentDef.Model, v0.2). A per-run context override wins over
+	// it; empty = the role's configured model.
+	fixedModel string
 	// main marks the root agent's model: only it honors a per-run
 	// model override from the context. Subagent models are built
 	// with main=false and always resolve from config.
@@ -125,9 +129,11 @@ func (k *Kit) runStateFor(ctx context.Context) *runState {
 
 func (m *resolvingModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
-		override := ""
+		override := m.fixedModel
 		if m.main {
-			override = modelOverrideFromContext(ctx)
+			if ctxOverride := modelOverrideFromContext(ctx); ctxOverride != "" {
+				override = ctxOverride
+			}
 		}
 		resolved, err := m.kit.resolveRoleModel(ctx, m.role, override)
 		if err != nil {

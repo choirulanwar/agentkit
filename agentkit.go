@@ -4,8 +4,10 @@
 // webserver of its own and no UI. A host constructs one Kit bound to a
 // file-based root directory (default ~/.agents), mounts Kit.Handler()
 // (AG-UI over HTTP/SSE) on its own webserver, and/or drives agents
-// headlessly through Agent.Run. The full contract this module
-// implements lives in CONTRACT.md (frozen 2026-12-02).
+// headlessly through Agent.Run. The v0.1 contract was frozen
+// 2026-12-02; v0.2 (2026-12-16) adds host-supplied per-owner
+// agents (AgentSource), per-agent ToolPolicy, and the team/ and
+// schedule/ packages, all additively. See README.md.
 package agentkit
 
 import (
@@ -26,7 +28,7 @@ import (
 )
 
 // Version is the agentkit module version (semver, Bab 11).
-const Version = "0.1.0-spike"
+const Version = "0.2.0"
 
 // Config configures one Kit. The zero value is usable: Root defaults
 // to ~/.agents and the session store defaults to JSONL files under
@@ -67,6 +69,16 @@ type Config struct {
 	// optional). Nil = StubSpawner: ACP calls fail with a clear
 	// not-implemented error.
 	ExternalSpawner ExternalSpawner
+	// AgentSource supplies host-owned agent definitions per scope
+	// (v0.2), alongside the file-based agents under Root/agents.
+	// Nil = file-based only (v0.1 behavior).
+	AgentSource AgentSource
+	// MemoryStore replaces the memory pack's file store with a
+	// host-backed store (v0.2), so entries can live in the host's
+	// database scoped per agent+owner. Setting it enables the
+	// memory tools unless MemoryPack is explicitly false. Nil =
+	// the bundled FileStore under Root/memory.
+	MemoryStore memorypack.Memory
 }
 
 // Kit is one agentkit installation bound to one root directory.
@@ -91,14 +103,19 @@ type Kit struct {
 	fallbackSup *kittools.Supervisor
 	subSem      chan struct{}
 	lspMgr      *codingpack.LSPManager
-	memStore    *memorypack.FileStore
+	memStore    memorypack.Memory
 }
 
-// AgentInfo describes one agent found under Root/agents.
+// AgentInfo describes one agent: file-based under Root/agents, or
+// host-supplied through an AgentSource (then ID and OwnerScope are
+// set, v0.2).
 type AgentInfo struct {
+	ID          string `json:"id,omitempty"`
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	ModelRole   string `json:"modelRole"`
+	Model       string `json:"model,omitempty"`
+	OwnerScope  string `json:"ownerScope,omitempty"`
 }
 
 // Agent is a handle to one named agent of a Kit.
@@ -106,6 +123,10 @@ type Agent struct {
 	kit *Kit
 	def *AgentDef
 }
+
+// Def returns the definition this handle was resolved from. Treat
+// it as read-only.
+func (a *Agent) Def() *AgentDef { return a.def }
 
 // New constructs a Kit. It performs no network calls (Bab 4): MCP
 // connections open lazily on the first run that needs them.
@@ -178,6 +199,9 @@ func (k *Kit) CodingPackEnabled() bool {
 func (k *Kit) MemoryPackEnabled() bool {
 	if k.cfg.MemoryPack != nil {
 		return *k.cfg.MemoryPack
+	}
+	if k.cfg.MemoryStore != nil {
+		return true
 	}
 	return k.fcfg.MemoryPack
 }

@@ -77,7 +77,7 @@ func (k *Kit) subagentTools(ctx context.Context, parent *AgentDef, skills []Skil
 			// The prototype child is built once for the stable
 			// declaration; the tool rebuilt on every call gets a
 			// fresh model deadline (see lazySubagentTool).
-			child, err := k.buildSubagentAgent(def, skills, core, mcpToolsets, time.Time{})
+			child, err := k.buildSubagentAgent(def, skills, core, mcpToolsets, parent.ToolPolicy, time.Time{})
 			if err != nil {
 				return nil, fmt.Errorf("subagent %q: %w", def.Name, err)
 			}
@@ -126,6 +126,7 @@ type lazySubagentTool struct {
 	skills      []Skill
 	core        []tool.Tool
 	mcpToolsets []tool.Toolset
+	policy      *ToolPolicy
 	sem         chan struct{}
 	proto       runnableTool
 }
@@ -163,7 +164,7 @@ func (t lazySubagentTool) Run(ctx agent.Context, args any) (map[string]any, erro
 	if timeout <= 0 {
 		timeout = 300 * time.Second
 	}
-	child, err := t.kit.buildSubagentAgent(t.def, t.skills, t.core, t.mcpToolsets, time.Now().Add(timeout))
+	child, err := t.kit.buildSubagentAgent(t.def, t.skills, t.core, t.mcpToolsets, t.policy, time.Now().Add(timeout))
 	if err != nil {
 		return nil, fmt.Errorf("subagent %q: %w", t.def.Name, err)
 	}
@@ -180,11 +181,12 @@ func (t lazySubagentTool) Run(ctx agent.Context, args any) (map[string]any, erro
 // filtered tool universe, and no subagents of its own (depth 1).
 // When deadline is non-zero the child's model is wrapped so every
 // call is cancelled at that deadline (Bab 8.4 timeoutSeconds).
-func (k *Kit) buildSubagentAgent(def SubagentDef, skills []Skill, core []tool.Tool, mcpToolsets []tool.Toolset, deadline time.Time) (agent.Agent, error) {
+func (k *Kit) buildSubagentAgent(def SubagentDef, skills []Skill, core []tool.Tool, mcpToolsets []tool.Toolset, policy *ToolPolicy, deadline time.Time) (agent.Agent, error) {
 	childTools := filterTools(def, core)
-	confirmProvider := func(name string, args any) bool {
-		return k.fcfg.Approval.RequiresApproval(name)
-	}
+	// The parent agent's ToolPolicy approval list applies inside
+	// the subagent too (v0.2); its allowlist already filtered the
+	// core/MCP universe the child inherits.
+	confirmProvider := k.approvalProviderFor(policy)
 	toolsets := []tool.Toolset{
 		tool.WithConfirmation(staticToolset{name: "agentkit-subagent-" + def.Name, tools: childTools}, false, confirmProvider),
 	}
@@ -194,7 +196,7 @@ func (k *Kit) buildSubagentAgent(def SubagentDef, skills []Skill, core []tool.To
 		}
 	}
 	instruction := def.Body
-	if cat := SkillCatalog(skills); cat != "" {
+	if cat := SkillCatalog(skills); cat != "" && policy.Allows("use_skill") {
 		instruction += "\n\n" + cat
 	}
 	var llm model.LLM = &resolvingModel{kit: k, role: def.Role}

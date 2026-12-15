@@ -62,7 +62,7 @@ func (a *Agent) Run(ctx context.Context, req RunRequest) iter.Seq2[Event, error]
 				yield(Event{Type: EventRunError, ThreadID: req.ThreadID, Error: err.Error(), Reason: runErrorReason(err), Timestamp: time.Now()}, err)
 				return
 			}
-			a.kit.logger.Warn("agentkit: transient run failure before output, retrying run", "agent", a.def.Name, "err", err)
+			a.kit.logger.Warn("agentkit: transient run failure before output, retrying run", "agent", a.def.Key(), "err", err)
 			if serr := sleepCtx(ctx, retryBackoff(attempt)); serr != nil {
 				yield(Event{Type: EventRunError, ThreadID: req.ThreadID, Error: serr.Error(), Reason: runErrorReason(serr), Timestamp: time.Now()}, serr)
 				return
@@ -99,13 +99,13 @@ func (a *Agent) runOnce(ctx context.Context, req RunRequest, yield func(Event, e
 	}
 
 	// Ensure the session exists, pinning the workspace when asked.
-	if _, err := k.store.Get(ctx, &session.GetRequest{AppName: a.def.Name, UserID: scopeHash, SessionID: threadID}); err != nil {
+	if _, err := k.store.Get(ctx, &session.GetRequest{AppName: a.def.Key(), UserID: scopeHash, SessionID: threadID}); err != nil {
 		state := map[string]any{}
 		if req.Workspace != "" {
 			state[workspaceStateKey] = req.Workspace
 		}
 		if _, err := k.store.Create(ctx, &session.CreateRequest{
-			AppName: a.def.Name, UserID: scopeHash, SessionID: threadID, State: state,
+			AppName: a.def.Key(), UserID: scopeHash, SessionID: threadID, State: state,
 		}); err != nil {
 			return false, fmt.Errorf("agentkit: create session: %w", err)
 		}
@@ -117,24 +117,24 @@ func (a *Agent) runOnce(ctx context.Context, req RunRequest, yield func(Event, e
 	}
 	_ = os.MkdirAll(workspace, 0o755)
 
-	rs := k.runs.begin(a.def.Name, scopeHash, threadID, workspace)
-	defer k.runs.end(a.def.Name, scopeHash, threadID)
+	rs := k.runs.begin(a.def.Key(), scopeHash, threadID, workspace)
+	defer k.runs.end(a.def.Key(), scopeHash, threadID)
 	if us, ok := k.store.(SessionUsageStore); ok {
-		if total, err := us.SessionUsage(ctx, a.def.Name, scopeHash, threadID); err == nil {
+		if total, err := us.SessionUsage(ctx, a.def.Key(), scopeHash, threadID); err == nil {
 			rs.sessionBase = total
 		}
 	}
 
 	// Bab 5 pre-turn maintenance: dangling-call repair, then
 	// autocompact when the history crossed the threshold.
-	if _, err := RepairDanglingCalls(ctx, k.store, a.def.Name, scopeHash, threadID); err != nil {
+	if _, err := RepairDanglingCalls(ctx, k.store, a.def.Key(), scopeHash, threadID); err != nil {
 		k.logger.Warn("agentkit: dangling-call repair failed", "err", err)
 	}
 	window := DefaultContextWindow
 	if resolved, err := k.resolveRole(ctx, a.def.ModelRole); err == nil && resolved.ContextWindow > 0 {
 		window = resolved.ContextWindow
 	}
-	if _, err := k.maybeAutocompact(ctx, a.def.Name, scopeHash, threadID, window); err != nil {
+	if _, err := k.maybeAutocompact(ctx, a.def.Key(), scopeHash, threadID, window); err != nil {
 		k.logger.Warn("agentkit: autocompact failed", "err", err)
 	}
 
@@ -144,7 +144,7 @@ func (a *Agent) runOnce(ctx context.Context, req RunRequest, yield func(Event, e
 	}
 
 	r, err := runner.New(runner.Config{
-		AppName:           a.def.Name,
+		AppName:           a.def.Key(),
 		Agent:             assembled.agent,
 		SessionService:    k.store,
 		AutoCreateSession: true,
@@ -188,14 +188,14 @@ func (a *Agent) runOnce(ctx context.Context, req RunRequest, yield func(Event, e
 	// Persist session usage + emit the metering summary (Bab 8.8).
 	byRole, total, tools := rs.totals()
 	metering := &RunMetering{
-		Agent: a.def.Name, Provider: rs.providerName, Model: rs.modelName,
+		Agent: a.def.Key(), Provider: rs.providerName, Model: rs.modelName,
 		TokensByRole: byRole, TotalTokens: total,
 		SessionTotalTokens: rs.sessionBase + total,
 		ToolsCalled:        tools,
 		DurationMillis:     time.Since(rs.startedAt).Milliseconds(),
 	}
 	if us, ok := k.store.(SessionUsageStore); ok {
-		_ = us.RecordSessionUsage(ctx, a.def.Name, scopeHash, threadID, rs.sessionBase+total)
+		_ = us.RecordSessionUsage(ctx, a.def.Key(), scopeHash, threadID, rs.sessionBase+total)
 	}
 	k.emit(Event{Type: EventRunSummary, RunID: runID, ThreadID: threadID, Metering: metering, Timestamp: time.Now()})
 
@@ -213,7 +213,7 @@ func (a *Agent) pendingConfirmationIDs(ctx context.Context, req RunRequest) []st
 	if !ok {
 		return nil
 	}
-	events, err := hs.History(ctx, a.def.Name, ScopeHash(req.ScopeID), req.ThreadID)
+	events, err := hs.History(ctx, a.def.Key(), ScopeHash(req.ScopeID), req.ThreadID)
 	if err != nil {
 		return nil
 	}

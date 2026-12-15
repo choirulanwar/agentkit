@@ -65,3 +65,92 @@ header pada request `run_sse`:
 Kedua override hanya berlaku untuk agent utama pada run itu saja —
 tidak pernah disimpan, tidak bocor ke run berikutnya, dan tidak
 mengubah resolusi role untuk subagent/kompaksi.
+
+## v0.2 — agent per-owner, tool policy, team, schedule (2026-12-16)
+
+Kontrak naik ke **v0.2** secara aditif: seluruh perilaku v0.1
+(file-based `SOUL.md`, handler AG-UI, session store, konfirmasi
+HITL, budget, subagent) tetap jalan tanpa perubahan di host.
+Agent tetap polos/generik — tidak ada workflow atau domain apa pun
+di module; kemampuan datang dari tool host/MCP. Coding pack tetap
+opsional dan tidak menjadi default.
+
+Yang baru:
+
+- **`AgentSource`** — host menyediakan definisi agent per
+  owner/scope dari storage-nya sendiri (mis. database), di samping
+  agent file-based yang tetap jadi bawaan dan terlihat semua scope.
+  Resolusi lewat `Kit.AgentFor(ctx, scope, id)` dan
+  `Kit.AgentsFor(ctx, scope)` (listing opsional via `AgentLister`).
+  Header `X-Agentkit-Agent` + `X-Agentkit-Scope` di handler AG-UI
+  menerima ID agent dari source; scope lain mendapat 404. Definisi
+  dibaca segar tiap resolusi, jadi edit host berlaku di run
+  berikutnya. ID harus unik lintas owner (session dikunci per ID).
+- **`AgentDef` diperluas** — `ID`, `OwnerScope`, `Model` (pin nama
+  model konkret di provider role-nya; override per-run
+  `X-Agentkit-Model` tetap menang), dan `ToolPolicy`.
+- **`ToolPolicy`** — allowlist tool per agent + daftar tool wajib
+  approval. Nil policy = perilaku v0.1 (semua tool). `Allow` nil =
+  tanpa restriksi allowlist; `Allow` kosong non-nil = agent tanpa
+  tool sama sekali. Filtering ditegakkan saat assembly untuk core
+  tools, `ExtraTools` host, tool MCP (nama berprefix
+  `<server>_<tool>`), dan tool subagent; subagent mewarisi universe
+  yang sudah terfilter dan daftar approval parent-nya, jadi tidak
+  bisa jadi jalan pintas. Tool wajib-approval melewati flow
+  konfirmasi HITL yang sama dengan `approval.requireForTools`.
+- **Package `team/`** — room generik: member, transkrip bersama
+  di belakang interface `Store`, routing deterministik (mention
+  `@Nama` → koordinator → semua member), handoff antar member, dan
+  batas `MaxTurns` per run. `Kit.TeamRunner()` mengadaptasi
+  `Agent.Run` menjadi `team.Runner`. Turn member yang berhenti di
+  approval HITL mengembalikan error — UX approval di dalam room
+  adalah keputusan host.
+- **Package `schedule/`** — definisi routine cron 5-field (parser
+  sendiri, tanpa dependensi baru; list/range/step/nama bulan-hari,
+  semantik OR dom/dow standar), `Next()`, interface `Store`, dan
+  `Engine.Tick(ctx, now)` yang menjalankan jadwal jatuh tempo lewat
+  callback host. Host yang menjalankan ticker. Firing yang terlewat
+  selama downtime di-coalesce jadi satu firing untuk slot terakhir.
+  Tidak ada perilaku proactive.
+- **Memory per agent+owner** — `Config.MemoryStore` menerima store
+  host (mengaktifkan memory tools kecuali `MemoryPack` eksplisit
+  false). Entry distempel `OwnerScope`+`AgentID` dan bacaan
+  terfilter ke scope itu plus entry bersama; store host dapat
+  mengimplementasikan `memorypack.ScopedMemory` untuk filtering di
+  query-nya sendiri. `FileStore` tetap implementasi bawaan.
+  Catatan kontrak: `Memory.Search` dengan limit negatif berarti
+  tanpa limit (dipakai filtering scope untuk store non-scoped).
+
+Yang sengaja ditunda: memisah `codingpack` menjadi module
+tersendiri. Pack itu sudah opsional dan mati secara default;
+memisahnya sekarang akan memecah versioning module (host harus
+me-require dua module dan menyelaraskan versinya) tanpa manfaat
+fungsional untuk konsumen saat ini. Ditinjau lagi bila ada host
+yang benar-benar dirugikan dependensinya.
+
+### Gerbang penerimaan v0.2
+
+Seluruhnya teruji otomatis (`go test ./...`, stub model, tanpa
+provider live):
+
+1. Agent dari `AgentSource` ter-resolve per owner, menjalankan
+   instruksinya, tidak terlihat scope lain, dan ter-listing di
+   `AgentsFor`; `OwnerScope` yang tidak cocok ditolak.
+2. Allowlist menolak tool core/host/MCP yang tidak diizinkan
+   (tidak pernah dideklarasikan ke model); allowlist kosong =
+   tanpa tool; nil policy = semua tool seperti v0.1.
+3. `ToolPolicy.RequireApproval` menghentikan run sebagai
+   interrupt HITL dan resume-approve menjalankannya, tanpa
+   konfigurasi `config.json`.
+4. `AgentDef.Model` mem-pin nama model yang sampai ke provider.
+5. Handler AG-UI melayani agent dari source via header
+   agent+scope; scope lain 404.
+6. Memory store host ter-stempel dan terisolasi per agent+owner.
+7. Routing team: urutan mention, fallback koordinator, semua
+   member, handoff, dan `MaxTurns` menghentikan loop handoff;
+   `Kit.TeamRunner` menjalankan room agent host end-to-end.
+8. Cron `Next()` benar untuk step/list/range/nama/OR dom-dow/
+   leap day; ekspresi invalid ditolak; `Tick` meng-coalesce
+   firing terlewat, mempersist `LastRunAt`, dan tidak refire
+   setelah callback error.
+9. Seluruh test v0.1 tetap hijau tanpa dilemahkan.

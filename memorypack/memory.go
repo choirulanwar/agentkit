@@ -29,22 +29,65 @@ const (
 	LayerProcedures = "procedures"
 )
 
+// Scope identifies whose memory an entry belongs to (v0.2): the
+// host owner scope plus the agent identity. The zero Scope is the
+// shared, unscoped memory of v0.1.
+type Scope struct {
+	OwnerScope string `json:"ownerScope,omitempty"`
+	AgentID    string `json:"agentId,omitempty"`
+}
+
 // Entry is one memory record.
 type Entry struct {
-	ID        string    `json:"id"`
-	Layer     string    `json:"layer"`
-	Text      string    `json:"text"`
-	Tags      []string  `json:"tags,omitempty"`
-	CreatedAt time.Time `json:"createdAt"`
+	ID string `json:"id"`
+	// OwnerScope and AgentID scope the entry to one owner+agent
+	// (v0.2). Empty = shared memory, visible to every scope.
+	OwnerScope string    `json:"ownerScope,omitempty"`
+	AgentID    string    `json:"agentId,omitempty"`
+	Layer      string    `json:"layer"`
+	Text       string    `json:"text"`
+	Tags       []string  `json:"tags,omitempty"`
+	CreatedAt  time.Time `json:"createdAt"`
+}
+
+// visibleTo reports whether an entry may be read under scope: an
+// entry with no owner/agent is shared; a scoped entry is visible
+// only to its exact owner+agent. A zero scope reads everything
+// (host/admin view, and the v0.1 unscoped behavior).
+func (e Entry) visibleTo(scope Scope) bool {
+	if scope == (Scope{}) {
+		return true
+	}
+	if e.OwnerScope != "" && e.OwnerScope != scope.OwnerScope {
+		return false
+	}
+	if e.AgentID != "" && e.AgentID != scope.AgentID {
+		return false
+	}
+	return true
 }
 
 // Memory is the pluggable long-term memory interface (Bab 9.3).
 // Hosts may back it with anything; FileStore is the bundled
-// minimal implementation.
+// minimal implementation. Search limit: 0 means the store's
+// default page size, a negative limit means no limit (v0.2 —
+// ToolsFor relies on it to filter by scope after ranking when the
+// store does not implement ScopedMemory).
 type Memory interface {
 	Store(ctx context.Context, e Entry) (Entry, error)
 	Search(ctx context.Context, query string, limit int) ([]Entry, error)
 	List(ctx context.Context, layer string) ([]Entry, error)
+}
+
+// ScopedMemory is the optional scoped half of Memory (v0.2). A
+// host store backed by a database implements it to filter by
+// owner+agent in its own queries; stores that do not implement it
+// still get correct isolation from ToolsFor, which stamps the
+// scope on writes and filters reads by the entry fields.
+type ScopedMemory interface {
+	Memory
+	SearchScoped(ctx context.Context, scope Scope, query string, limit int) ([]Entry, error)
+	ListScoped(ctx context.Context, scope Scope, layer string) ([]Entry, error)
 }
 
 // FileStore is a Memory backed by one JSON file (memory.json) in a
@@ -124,7 +167,7 @@ func (s *FileStore) Search(ctx context.Context, query string, limit int) ([]Entr
 	if err != nil {
 		return nil, err
 	}
-	if limit <= 0 {
+	if limit == 0 {
 		limit = 10
 	}
 	terms := strings.Fields(strings.ToLower(query))
@@ -151,9 +194,13 @@ func (s *FileStore) Search(ctx context.Context, query string, limit int) ([]Entr
 		}
 		return hits[i].e.CreatedAt.After(hits[j].e.CreatedAt)
 	})
-	out := make([]Entry, 0, limit)
+	capHint := limit
+	if capHint < 0 {
+		capHint = 0
+	}
+	out := make([]Entry, 0, capHint)
 	for _, h := range hits {
-		if len(out) >= limit {
+		if limit > 0 && len(out) >= limit {
 			break
 		}
 		out = append(out, h.e)
@@ -180,6 +227,38 @@ func (s *FileStore) List(ctx context.Context, layer string) ([]Entry, error) {
 	return out, nil
 }
 
+// SearchScoped is Search restricted to entries visible to scope.
+func (s *FileStore) SearchScoped(ctx context.Context, scope Scope, query string, limit int) ([]Entry, error) {
+	hits, err := s.Search(ctx, query, -1)
+	if err != nil {
+		return nil, err
+	}
+	return filterVisible(hits, scope, limit), nil
+}
+
+// ListScoped is List restricted to entries visible to scope.
+func (s *FileStore) ListScoped(ctx context.Context, scope Scope, layer string) ([]Entry, error) {
+	entries, err := s.List(ctx, layer)
+	if err != nil {
+		return nil, err
+	}
+	return filterVisible(entries, scope, 0), nil
+}
+
+func filterVisible(entries []Entry, scope Scope, limit int) []Entry {
+	out := make([]Entry, 0, len(entries))
+	for _, e := range entries {
+		if !e.visibleTo(scope) {
+			continue
+		}
+		out = append(out, e)
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
 type storeArgs struct {
 	Layer string   `json:"layer,omitempty"`
 	Text  string   `json:"text"`
@@ -191,13 +270,22 @@ type searchArgs struct {
 }
 
 // Tools returns the memory tools offered to agents when the pack
-// is on: memory_store and memory_search.
+// is on: memory_store and memory_search, unscoped (v0.1 shape).
 func Tools(m Memory) ([]tool.Tool, error) {
+	return ToolsFor(m, Scope{})
+}
+
+// ToolsFor returns the memory tools bound to one owner+agent scope
+// (v0.2): writes are stamped with the scope, reads only see shared
+// entries plus that scope's own. The agent cannot widen its scope
+// through tool arguments — the scope is closed over, never an
+// argument.
+func ToolsFor(m Memory, scope Scope) ([]tool.Tool, error) {
 	store, err := functiontool.New(functiontool.Config{
 		Name:        "memory_store",
 		Description: "Store a long-term memory entry (layer: identity|episodes|facts|procedures).",
 	}, func(ctx agent.Context, args storeArgs) (map[string]any, error) {
-		e, err := m.Store(ctx, Entry{Layer: args.Layer, Text: args.Text, Tags: args.Tags})
+		e, err := m.Store(ctx, Entry{OwnerScope: scope.OwnerScope, AgentID: scope.AgentID, Layer: args.Layer, Text: args.Text, Tags: args.Tags})
 		if err != nil {
 			return nil, err
 		}
@@ -210,7 +298,16 @@ func Tools(m Memory) ([]tool.Tool, error) {
 		Name:        "memory_search",
 		Description: "Search long-term memory by keywords.",
 	}, func(ctx agent.Context, args searchArgs) (map[string]any, error) {
-		hits, err := m.Search(ctx, args.Query, args.Limit)
+		var hits []Entry
+		var err error
+		if sm, ok := m.(ScopedMemory); ok {
+			hits, err = sm.SearchScoped(ctx, scope, args.Query, args.Limit)
+		} else {
+			hits, err = m.Search(ctx, args.Query, -1)
+			if err == nil {
+				hits = filterVisible(hits, scope, args.Limit)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}

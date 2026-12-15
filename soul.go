@@ -8,16 +8,48 @@ import (
 	"sort"
 )
 
-// AgentDef is one agent definition loaded from agents/<name>/SOUL.md
-// (Bab 3.2). The body of SOUL.md is the agent's core system prompt.
+// AgentDef is one agent definition. File-based definitions load
+// from agents/<name>/SOUL.md (Bab 3.2), whose body is the agent's
+// core system prompt; host definitions come from an AgentSource
+// (v0.2) with the same shape. An agent is a plain, generic preset —
+// name, instructions, model choice, tool policy — with no workflow
+// or domain baked in.
 type AgentDef struct {
+	// ID is the stable unique identity of a host-supplied agent
+	// (v0.2). Empty for file-based agents, whose Name is the
+	// identity. Sessions are keyed by Key(), so IDs must be unique
+	// across owners.
+	ID string
+	// OwnerScope is the host scope that owns this agent (v0.2).
+	// Empty means shared/file-based, visible to every scope. When
+	// set, Kit.AgentFor refuses to resolve the agent for any other
+	// scope.
+	OwnerScope  string
 	Name        string
 	Description string
 	// ModelRole is the model role named by the SOUL frontmatter
-	// ("model:"), defaulting to "default" (Bab 6.4).
+	// ("model:"), defaulting to "default" (Bab 6.4). The role picks
+	// the provider; Model below may override the model name on it.
 	ModelRole string
-	Body      string
-	Dir       string
+	// Model optionally pins a concrete model name on the role's
+	// provider (v0.2), replacing the role's configured model. A
+	// per-run X-Agentkit-Model override still wins for that run.
+	// Empty = the role's configured model (v0.1 behavior).
+	Model string
+	// ToolPolicy restricts this agent's tools (v0.2). Nil = every
+	// tool the kit offers, as in v0.1.
+	ToolPolicy *ToolPolicy
+	Body       string
+	Dir        string
+}
+
+// Key is the agent's identity for sessions, assembly caching and
+// transport routing: ID when set, else Name.
+func (d *AgentDef) Key() string {
+	if d.ID != "" {
+		return d.ID
+	}
+	return d.Name
 }
 
 // LoadAgentDefs reads every agents/<name>/SOUL.md under root. A

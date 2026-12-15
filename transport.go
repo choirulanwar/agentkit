@@ -2,8 +2,12 @@ package agentkit
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -55,8 +59,30 @@ const modelHeader = "X-Agentkit-Model"
 // or empty = no reasoning parameter is sent (provider default).
 const reasoningHeader = "X-Agentkit-Reasoning"
 
-// aguiPrefix is the internal alis path prefix for one agent.
+// aguiPrefix is the internal alis path prefix for one file-based
+// agent (v0.1 scheme, unchanged).
 func aguiPrefix(agentName string) string { return "/agentkit-" + agentName }
+
+// aguiPrefixFor is the internal alis path prefix for a resolved
+// definition. Host-supplied IDs may contain characters that are
+// unsafe in a path, so they are sanitized and suffixed with a short
+// hash of the exact key to stay unique.
+func aguiPrefixFor(def *AgentDef) string {
+	if def.ID == "" {
+		return aguiPrefix(def.Name)
+	}
+	var b strings.Builder
+	for _, r := range def.ID {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	sum := sha256.Sum256([]byte(def.Key()))
+	return "/agentkit-" + b.String() + "-" + hex.EncodeToString(sum[:4])
+}
 
 // scopeInterceptor supplies the AG-UI user identity from the
 // host-forwarded scope header: userID = scopeHash(scope).
@@ -97,21 +123,43 @@ func (s scopeInterceptor) After(ctx context.Context, callCtx *agui.CallContext, 
 }
 
 // agentLoader adapts a Kit to the ADK agent.Loader the alis
-// runtime consumes: it serves exactly one agent name.
+// runtime consumes: it serves exactly one agent key. For a
+// host-supplied agent (id set, v0.2) the definition is re-resolved
+// from the AgentSource on every load, so host edits apply to the
+// next run; scope is the owner scope the route was registered
+// under, and Handler re-validates ownership per request before
+// forwarding.
 type agentLoader struct {
-	kit  *Kit
-	name string
+	kit   *Kit
+	key   string // session app name: def.Key()
+	scope string // owner scope for source agents
+	id    string // AgentSource id; empty = file-based agent named key
+	// runtime is the ADK agent name (agentRuntimeName); the alis
+	// runtime may ask the loader for the agent by that name.
+	runtime string
 }
 
-func (l *agentLoader) ListAgents() []string { return []string{l.name} }
+func (l *agentLoader) ListAgents() []string { return []string{l.key} }
 
 func (l *agentLoader) LoadAgent(name string) (agent.Agent, error) {
-	if name != "" && name != l.name {
-		return nil, fmt.Errorf("agentkit: cannot load agent %q from loader for %q", name, l.name)
+	if name != "" && name != l.key && name != l.runtime {
+		return nil, fmt.Errorf("agentkit: cannot load agent %q from loader for %q", name, l.key)
 	}
-	def, ok := l.kit.agents[l.name]
-	if !ok {
-		return nil, fmt.Errorf("agentkit: agent %q not found", l.name)
+	var def *AgentDef
+	if l.id != "" {
+		a, err := l.kit.AgentFor(context.Background(), l.scope, l.id)
+		if err != nil {
+			return nil, err
+		}
+		def = a.def
+	} else {
+		l.kit.mu.Lock()
+		d, ok := l.kit.agents[l.key]
+		l.kit.mu.Unlock()
+		if !ok {
+			return nil, fmt.Errorf("agentkit: agent %q not found", l.key)
+		}
+		def = d
 	}
 	assembled, err := l.kit.assemble(context.Background(), def)
 	if err != nil {
@@ -121,9 +169,9 @@ func (l *agentLoader) LoadAgent(name string) (agent.Agent, error) {
 }
 
 func (l *agentLoader) RootAgent() agent.Agent {
-	a, err := l.LoadAgent(l.name)
+	a, err := l.LoadAgent(l.key)
 	if err != nil {
-		l.kit.logger.Error("agentkit: root agent build failed", "agent", l.name, "err", err)
+		l.kit.logger.Error("agentkit: root agent build failed", "agent", l.key, "err", err)
 		return nil
 	}
 	return a
@@ -138,6 +186,10 @@ func (k *Kit) Handler() http.Handler {
 			http.Error(w, "agentkit transport setup failed: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		scope := r.Header.Get(scopeHeader)
+		if scope == "" {
+			scope = "default"
+		}
 		name := r.Header.Get(agentHeader)
 		if name == "" {
 			infos := k.Agents()
@@ -148,12 +200,25 @@ func (k *Kit) Handler() http.Handler {
 			name = infos[0].Name
 			k.logger.Debug("agentkit: no agent header, defaulting", "agent", name)
 		}
-		if _, ok := k.Agent(name); !ok {
-			http.Error(w, "agentkit: unknown agent "+name, http.StatusNotFound)
+		// Resolve per scope (v0.2): host-supplied agents are only
+		// visible to their owner scope; file agents resolve for
+		// every scope as in v0.1.
+		resolved, err := k.AgentFor(r.Context(), scope, name)
+		if err != nil {
+			if errors.Is(err, ErrAgentNotFound) {
+				http.Error(w, "agentkit: unknown agent "+name, http.StatusNotFound)
+			} else {
+				http.Error(w, "agentkit: agent lookup failed: "+err.Error(), http.StatusInternalServerError)
+			}
+			return
+		}
+		prefix, err := k.ensureTransportFor(resolved.def, scope)
+		if err != nil {
+			http.Error(w, "agentkit transport setup failed: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 		r2 := r.Clone(r.Context())
-		r2.URL.Path = aguiPrefix(name) + "/run_sse"
+		r2.URL.Path = prefix + "/run_sse"
 		alismux.HTTPHandler().ServeHTTP(w, r2)
 	})
 }
@@ -163,36 +228,58 @@ func (k *Kit) Handler() http.Handler {
 // Kit to serve an agent name owns its routes; a later Kit can still
 // register prefixes nobody claimed yet).
 func (k *Kit) setupTransport() error {
-	transportMu.Lock()
-	defer transportMu.Unlock()
 	for _, info := range k.Agents() {
-		prefix := aguiPrefix(info.Name)
-		if registeredPrefixes[prefix] {
-			continue
+		if _, err := k.registerAgentRoute(&AgentDef{Name: info.Name}, ""); err != nil {
+			return err
 		}
-		sub := agui.NewLauncher(info.Name,
-			agui.WithCORS(agui.CORSConfig{AllowedOrigins: []string{"*"}}),
-			agui.WithInterceptor(scopeInterceptor{kit: k}),
-			agui.WithMessagesSnapshotOnRunEnd(),
-			// WithThreadService intentionally omitted (Bab 7 /
-			// spaces-go lesson): its only constructor needs Cloud
-			// Spanner. Threads are agentkit's own JSONL store.
-		)
-		if _, err := sub.Parse([]string{"--path_prefix=" + prefix}); err != nil {
-			return fmt.Errorf("agentkit: parse agui flags for %q: %w", info.Name, err)
-		}
-		hr, ok := sub.(launchersweb.HostRouteSetup)
-		if !ok {
-			return fmt.Errorf("agentkit: agui launcher does not expose host routes")
-		}
-		cfg := &launcher.Config{
-			AgentLoader:    &agentLoader{kit: k, name: info.Name},
-			SessionService: k.store,
-		}
-		if err := hr.SetupHostRoutes(cfg); err != nil {
-			return fmt.Errorf("agentkit: setup agui routes for %q: %w", info.Name, err)
-		}
-		registeredPrefixes[prefix] = true
 	}
 	return nil
+}
+
+// ensureTransportFor registers the AG-UI route for one resolved
+// definition on first use (host-supplied agents are not known at
+// setup time) and returns its internal prefix.
+func (k *Kit) ensureTransportFor(def *AgentDef, scope string) (string, error) {
+	return k.registerAgentRoute(def, scope)
+}
+
+// registerAgentRoute registers one alis agui launcher for def on
+// the process-global alis mux, once per prefix per process. The
+// launcher app name is def.Key(), so handler sessions share the
+// Bab 5 triple with headless runs.
+func (k *Kit) registerAgentRoute(def *AgentDef, scope string) (string, error) {
+	prefix := aguiPrefixFor(def)
+	transportMu.Lock()
+	defer transportMu.Unlock()
+	if registeredPrefixes[prefix] {
+		return prefix, nil
+	}
+	loader := &agentLoader{kit: k, key: def.Key(), scope: scope, runtime: agentRuntimeName(def)}
+	if def.ID != "" {
+		loader.id = def.ID
+	}
+	sub := agui.NewLauncher(def.Key(),
+		agui.WithCORS(agui.CORSConfig{AllowedOrigins: []string{"*"}}),
+		agui.WithInterceptor(scopeInterceptor{kit: k}),
+		agui.WithMessagesSnapshotOnRunEnd(),
+		// WithThreadService intentionally omitted (Bab 7 /
+		// spaces-go lesson): its only constructor needs Cloud
+		// Spanner. Threads are agentkit's own JSONL store.
+	)
+	if _, err := sub.Parse([]string{"--path_prefix=" + prefix}); err != nil {
+		return "", fmt.Errorf("agentkit: parse agui flags for %q: %w", def.Key(), err)
+	}
+	hr, ok := sub.(launchersweb.HostRouteSetup)
+	if !ok {
+		return "", fmt.Errorf("agentkit: agui launcher does not expose host routes")
+	}
+	cfg := &launcher.Config{
+		AgentLoader:    loader,
+		SessionService: k.store,
+	}
+	if err := hr.SetupHostRoutes(cfg); err != nil {
+		return "", fmt.Errorf("agentkit: setup agui routes for %q: %w", def.Key(), err)
+	}
+	registeredPrefixes[prefix] = true
+	return prefix, nil
 }

@@ -2,10 +2,13 @@ package agentkit
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"google.golang.org/adk/v2/agent"
@@ -92,6 +95,94 @@ func (s staticToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
 	return s.tools, nil
 }
 
+// filteredToolset wraps a toolset (MCP) and offers only the tools
+// a ToolPolicy allows (v0.2). Filtering happens at Tools() time, so
+// a disallowed tool is never declared to the model.
+type filteredToolset struct {
+	inner  tool.Toolset
+	policy *ToolPolicy
+}
+
+func (f filteredToolset) Name() string { return f.inner.Name() }
+func (f filteredToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
+	tools, err := f.inner.Tools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return filterByPolicy(f.policy, tools), nil
+}
+
+// filterByPolicy keeps only the tools the policy allows. A nil
+// policy (or nil Allow) keeps everything, as in v0.1.
+func filterByPolicy(policy *ToolPolicy, tools []tool.Tool) []tool.Tool {
+	if policy == nil || policy.Allow == nil {
+		return tools
+	}
+	out := make([]tool.Tool, 0, len(tools))
+	for _, t := range tools {
+		if policy.Allows(t.Name()) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// approvalProviderFor builds the HITL confirmation predicate for
+// one agent: config.json approval.requireForTools (v0.1) union the
+// agent's own ToolPolicy.RequireApproval (v0.2).
+func (k *Kit) approvalProviderFor(policy *ToolPolicy) func(name string, args any) bool {
+	return func(name string, args any) bool {
+		return k.fcfg.Approval.RequiresApproval(name) || policy.RequiresApproval(name)
+	}
+}
+
+// defFingerprint hashes everything about a definition that changes
+// the assembled agent, so host-supplied definitions (fresh struct
+// per resolution) reuse the assembly cache until they actually
+// change, and an edit rebuilds on the next run.
+func defFingerprint(def *AgentDef) string {
+	h := sha256.New()
+	for _, part := range []string{def.Key(), def.OwnerScope, def.Name, def.Description, def.ModelRole, def.Model, def.Body} {
+		h.Write([]byte(part))
+		h.Write([]byte{0})
+	}
+	if def.ToolPolicy != nil {
+		h.Write([]byte{1})
+		if def.ToolPolicy.Allow == nil {
+			h.Write([]byte("allow:*"))
+		} else {
+			allow := append([]string(nil), def.ToolPolicy.Allow...)
+			sort.Strings(allow)
+			h.Write([]byte("allow:" + strings.Join(allow, ",")))
+		}
+		h.Write([]byte{0})
+		req := append([]string(nil), def.ToolPolicy.RequireApproval...)
+		sort.Strings(req)
+		h.Write([]byte("approve:" + strings.Join(req, ",")))
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// agentRuntimeName is the ADK agent name for a definition: the
+// file-agent name as-is (v0.1), or a sanitized form of the host ID
+// (IDs may contain characters ADK agent names reject).
+func agentRuntimeName(def *AgentDef) string {
+	if def.ID == "" {
+		return def.Name
+	}
+	var b strings.Builder
+	b.WriteString("agent_")
+	for _, r := range def.ID {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
 // assembledAgent is one built llmagent plus build metadata.
 type assembledAgent struct {
 	def         *AgentDef
@@ -107,8 +198,9 @@ func (k *Kit) assemble(ctx context.Context, def *AgentDef) (*assembledAgent, err
 	if err := k.reload(ctx); err != nil {
 		return nil, err
 	}
+	cacheKey := def.Key() + "\x00" + defFingerprint(def)
 	k.mu.Lock()
-	if a, ok := k.assembled[def.Name]; ok && a.def == def {
+	if a, ok := k.assembled[cacheKey]; ok {
 		k.mu.Unlock()
 		return a, nil
 	}
@@ -121,7 +213,7 @@ func (k *Kit) assemble(ctx context.Context, def *AgentDef) (*assembledAgent, err
 		return nil, err
 	}
 	k.mu.Lock()
-	k.assembled[def.Name] = built
+	k.assembled[cacheKey] = built
 	k.mu.Unlock()
 	return built, nil
 }
@@ -131,7 +223,7 @@ func (k *Kit) assemble(ctx context.Context, def *AgentDef) (*assembledAgent, err
 func (k *Kit) buildInstruction(def *AgentDef, skills []Skill) string {
 	var b strings.Builder
 	b.WriteString(def.Body)
-	if cat := SkillCatalog(skills); cat != "" {
+	if cat := SkillCatalog(skills); cat != "" && def.ToolPolicy.Allows("use_skill") {
 		b.WriteString("\n\n")
 		b.WriteString(cat)
 	}
@@ -144,8 +236,9 @@ func (k *Kit) buildInstruction(def *AgentDef, skills []Skill) string {
 }
 
 // coreTools builds the loose built-in tools shared by root agents
-// and (filtered) subagents.
-func (k *Kit) coreTools(skills []Skill) ([]tool.Tool, error) {
+// and (filtered) subagents. def scopes the memory tools to the
+// agent+owner (v0.2); nil def = shared memory.
+func (k *Kit) coreTools(def *AgentDef, skills []Skill) ([]tool.Tool, error) {
 	var tools []tool.Tool
 	fileTools, err := kittools.FileTools(k.workspaceFor)
 	if err != nil {
@@ -173,7 +266,11 @@ func (k *Kit) coreTools(skills []Skill) ([]tool.Tool, error) {
 	}
 	tools = append(tools, goal)
 	if k.MemoryPackEnabled() {
-		memTools, err := memorypack.Tools(k.memoryStore())
+		scope := memorypack.Scope{}
+		if def != nil {
+			scope = memorypack.Scope{OwnerScope: def.OwnerScope, AgentID: def.Key()}
+		}
+		memTools, err := memorypack.ToolsFor(k.memoryStore(), scope)
 		if err != nil {
 			return nil, err
 		}
@@ -194,8 +291,12 @@ func (k *Kit) coreTools(skills []Skill) ([]tool.Tool, error) {
 	return tools, nil
 }
 
-// memoryStore lazily opens the memory pack's file store.
-func (k *Kit) memoryStore() *memorypack.FileStore {
+// memoryStore returns the host's Config.MemoryStore when set
+// (v0.2), else lazily opens the memory pack's file store.
+func (k *Kit) memoryStore() memorypack.Memory {
+	if k.cfg.MemoryStore != nil {
+		return k.cfg.MemoryStore
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.memStore == nil {
@@ -251,15 +352,19 @@ func (k *Kit) commitMessage(ctx context.Context, diff string) (string, error) {
 
 // buildAgent assembles one root agent.
 func (k *Kit) buildAgent(ctx context.Context, def *AgentDef, skills []Skill, subs []SubagentDef) (*assembledAgent, error) {
-	core, err := k.coreTools(skills)
+	core, err := k.coreTools(def, skills)
 	if err != nil {
 		return nil, err
 	}
-	loose := append(append([]tool.Tool{}, core...), k.cfg.ExtraTools...)
+	// ToolPolicy (v0.2): core tools and host ExtraTools are
+	// filtered before assembly; a disallowed tool is never
+	// declared to the model. The filtered core is also what
+	// subagents inherit, so a subagent cannot reach a tool its
+	// parent agent is denied.
+	core = filterByPolicy(def.ToolPolicy, core)
+	loose := append(append([]tool.Tool{}, core...), filterByPolicy(def.ToolPolicy, k.cfg.ExtraTools)...)
 
-	confirmProvider := func(name string, args any) bool {
-		return k.fcfg.Approval.RequiresApproval(name)
-	}
+	confirmProvider := k.approvalProviderFor(def.ToolPolicy)
 	toolsets := []tool.Toolset{
 		tool.WithConfirmation(staticToolset{name: "agentkit-core", tools: loose}, false, confirmProvider),
 	}
@@ -273,12 +378,18 @@ func (k *Kit) buildAgent(ctx context.Context, def *AgentDef, skills []Skill, sub
 			k.logger.Info("agentkit: MCP server connected", "server", st.Name, "tools", st.ToolCount)
 		}
 	}
+	filteredMCP := make([]tool.Toolset, 0, len(mcpToolsets))
 	for _, ts := range mcpToolsets {
+		if def.ToolPolicy != nil && def.ToolPolicy.Allow != nil {
+			ts = filteredToolset{inner: ts, policy: def.ToolPolicy}
+		}
+		filteredMCP = append(filteredMCP, ts)
 		toolsets = append(toolsets, tool.WithConfirmation(ts, false, confirmProvider))
 	}
 
 	// Subagents as tools (Bab 8.4).
-	subTools, err := k.subagentTools(ctx, def, skills, core, mcpToolsets)
+	subTools, err := k.subagentTools(ctx, def, skills, core, filteredMCP)
+	subTools = filterByPolicy(def.ToolPolicy, subTools)
 	if err != nil {
 		return nil, err
 	}
@@ -288,9 +399,9 @@ func (k *Kit) buildAgent(ctx context.Context, def *AgentDef, skills []Skill, sub
 
 	instruction := k.buildInstruction(def, skills)
 	a, err := llmagent.New(llmagent.Config{
-		Name:                 def.Name,
+		Name:                 agentRuntimeName(def),
 		Description:          def.Description,
-		Model:                &resolvingModel{kit: k, role: def.ModelRole, main: true},
+		Model:                &resolvingModel{kit: k, role: def.ModelRole, fixedModel: def.Model, main: true},
 		Instruction:          instruction,
 		Toolsets:             toolsets,
 		BeforeAgentCallbacks: k.beforeTurnCallbacks(),
@@ -312,7 +423,10 @@ func (k *Kit) buildAgent(ctx context.Context, def *AgentDef, skills []Skill, sub
 	}
 	for _, st := range statuses {
 		for _, tn := range st.Tools {
-			names = append(names, ToolNamePrefix(st.Name)+"_"+tn)
+			full := ToolNamePrefix(st.Name) + "_" + tn
+			if def.ToolPolicy.Allows(full) {
+				names = append(names, full)
+			}
 		}
 	}
 	return &assembledAgent{def: def, agent: a, instruction: instruction, toolNames: names, mcpStatuses: statuses}, nil
