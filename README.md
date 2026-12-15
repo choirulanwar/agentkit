@@ -100,7 +100,9 @@ Yang baru:
   konfirmasi HITL yang sama dengan `approval.requireForTools`.
 - **Package `team/`** — room generik: member, transkrip bersama
   di belakang interface `Store`, routing deterministik (mention
-  `@Nama` → koordinator → semua member), handoff antar member, dan
+  `@Nama` → koordinator → semua member; nama member boleh
+  berspasi, `@Uji Penulis` dikenali dengan pencocokan nama
+  terpanjang), handoff antar member, dan
   batas `MaxTurns` per run. `Kit.TeamRunner()` mengadaptasi
   `Agent.Run` menjadi `team.Runner`. Turn member yang berhenti di
   approval HITL mengembalikan error — UX approval di dalam room

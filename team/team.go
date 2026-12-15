@@ -15,7 +15,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -239,22 +238,54 @@ func memberByName(room *Room, name string) (Member, bool) {
 	return Member{}, false
 }
 
-var mentionPattern = regexp.MustCompile(`@([A-Za-z0-9_][A-Za-z0-9_-]*)`)
-
 // Mentions returns the room members @mentioned in text, in order
 // of first mention, deduplicated. Matching is case-insensitive on
-// Member.Name; names with characters outside [A-Za-z0-9_-] cannot
-// be mentioned and hosts should keep mention names simple.
+// Member.Name and names may contain spaces ("@Uji Penulis"): at
+// each '@' the longest member name that matches there wins, and
+// the character after the name must not extend it (a letter,
+// digit, '_' or '-' right after the name means the mention is of
+// some longer word, not this member). Longest-first keeps "Uji"
+// from stealing a mention meant for "Uji Penulis" when both are
+// members.
 func Mentions(room *Room, text string) []Member {
+	members := append([]Member(nil), room.Members...)
+	sort.SliceStable(members, func(i, j int) bool {
+		return len(members[i].Name) > len(members[j].Name)
+	})
 	var out []Member
 	seen := map[string]bool{}
-	for _, match := range mentionPattern.FindAllStringSubmatch(text, -1) {
-		if m, ok := memberByName(room, match[1]); ok && !seen[m.Name] {
-			seen[m.Name] = true
-			out = append(out, m)
+	for i := 0; i < len(text); i++ {
+		if text[i] != '@' {
+			continue
+		}
+		rest := text[i+1:]
+		for _, m := range members {
+			if m.Name == "" || len(rest) < len(m.Name) {
+				continue
+			}
+			if !strings.EqualFold(rest[:len(m.Name)], m.Name) {
+				continue
+			}
+			if len(rest) > len(m.Name) && isMentionNameChar(rest[len(m.Name)]) {
+				continue
+			}
+			if !seen[m.Name] {
+				seen[m.Name] = true
+				out = append(out, m)
+			}
+			i += len(m.Name)
+			break
 		}
 	}
 	return out
+}
+
+// isMentionNameChar reports whether c could extend a mention
+// name, so "@Beta2" does not mention member "Beta".
+func isMentionNameChar(c byte) bool {
+	return c == '_' || c == '-' ||
+		(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		(c >= '0' && c <= '9') || c >= 0x80
 }
 
 // MemoryStore is an in-memory Store. Rooms are registered with

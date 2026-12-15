@@ -125,3 +125,63 @@ func TestUnknownRoom(t *testing.T) {
 		t.Fatal("expected error for unknown room")
 	}
 }
+
+// Member names with spaces must be mentionable: the UI chip
+// inserts "@Uji Penulis" verbatim, and only that member speaks.
+func TestSpacedNameMentionRouting(t *testing.T) {
+	rm := team.Room{
+		ID: "r1", OwnerScope: "o", MaxTurns: 8,
+		Members: []team.Member{
+			{AgentID: "p1", Name: "Uji Penulis"},
+			{AgentID: "e1", Name: "Uji Editor"},
+		},
+	}
+	eng, _ := engine(t, rm, func(ctx context.Context, turn team.Turn) (team.Reply, error) {
+		return team.Reply{Text: turn.Member.Name + " here"}, nil
+	})
+	msgs, err := eng.Run(context.Background(), "r1", "@Uji Penulis halo, jawab satu kata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(authors(msgs), ","); got != "user,Uji Penulis" {
+		t.Fatalf("spaced mention routing = %s", got)
+	}
+}
+
+// The longest name wins at an '@', and a name immediately
+// extended by more name characters is not a mention.
+func TestMentionLongestNameAndBoundary(t *testing.T) {
+	rm := &team.Room{Members: []team.Member{
+		{AgentID: "u1", Name: "Uji"},
+		{AgentID: "p1", Name: "Uji Penulis"},
+		{AgentID: "b1", Name: "Beta"},
+	}}
+	got := team.Mentions(rm, "@uji penulis and @Beta2 and @Uji, go")
+	if len(got) != 2 || got[0].Name != "Uji Penulis" || got[1].Name != "Uji" {
+		t.Fatalf("mentions = %+v", got)
+	}
+}
+
+// Handoff by @mention of a spaced name queues that member next.
+func TestSpacedNameHandoff(t *testing.T) {
+	rm := team.Room{
+		ID: "r1", OwnerScope: "o", MaxTurns: 8,
+		Members: []team.Member{
+			{AgentID: "p1", Name: "Uji Penulis"},
+			{AgentID: "e1", Name: "Uji Editor"},
+		},
+	}
+	eng, _ := engine(t, rm, func(ctx context.Context, turn team.Turn) (team.Reply, error) {
+		if turn.Member.Name == "Uji Penulis" {
+			return team.Reply{Text: "draft done, @Uji Editor please review"}, nil
+		}
+		return team.Reply{Text: "reviewed"}, nil
+	})
+	msgs, err := eng.Run(context.Background(), "r1", "@Uji Penulis write it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(authors(msgs), ","); got != "user,Uji Penulis,Uji Editor" {
+		t.Fatalf("spaced handoff routing = %s", got)
+	}
+}
