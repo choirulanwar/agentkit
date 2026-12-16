@@ -57,6 +57,13 @@ type stubModel struct {
 	// caller's context is done whenever the system instruction
 	// contains it (used by the in-process subagent timeout test).
 	BlockSys string
+	// StreamChunks, when set and the caller asked to stream,
+	// makes GenerateContent yield one Partial delta per chunk
+	// (plus a leading thought part) and then a final aggregated
+	// response, mimicking ADK's SSE model shape.
+	StreamChunks []string
+	// SawStream records whether any call arrived with stream=true.
+	SawStream bool
 }
 
 func (s *stubModel) Name() string { return "stub-model" }
@@ -73,7 +80,31 @@ func (s *stubModel) GenerateContent(ctx context.Context, req *model.LLMRequest, 
 			yield(nil, err)
 			return
 		}
+		if stream {
+			s.SawStream = true
+		}
+		chunks := s.StreamChunks
 		s.mu.Unlock()
+		if stream && len(chunks) > 0 {
+			full := strings.Join(chunks, "")
+			if !yield(&model.LLMResponse{Partial: true, Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "SECRET_THOUGHT", Thought: true}}}}, nil) {
+				return
+			}
+			for _, ch := range chunks {
+				if !yield(&model.LLMResponse{Partial: true, Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: ch}}}}, nil) {
+					return
+				}
+			}
+			yield(&model.LLMResponse{
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{TotalTokenCount: s.usage()},
+				TurnComplete:  true,
+				Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					{Text: "SECRET_THOUGHT", Thought: true},
+					{Text: full},
+				}},
+			}, nil)
+			return
+		}
 		if s.BlockSys != "" && strings.Contains(systemText(req), s.BlockSys) {
 			<-ctx.Done()
 			yield(nil, ctx.Err())

@@ -170,7 +170,12 @@ func (a *Agent) runOnce(ctx context.Context, req RunRequest, yield func(Event, e
 
 	conv := &eventConverter{}
 	var runErr error
-	for ev, err := range r.Run(ctx, scopeHash, threadID, msg, agent.RunConfig{}) {
+	// StreamingModeSSE: without it ADK calls the model with
+	// stream=false and the whole reply arrives as one lump, even
+	// though the transport and converter already handle deltas.
+	// Team turns and subagents funnel through this same Run, so
+	// this is the only call site that needs it.
+	for ev, err := range r.Run(ctx, scopeHash, threadID, msg, agent.RunConfig{StreamingMode: agent.StreamingModeSSE}) {
 		if err != nil {
 			runErr = err
 			break
@@ -321,45 +326,123 @@ func partToGenai(p Part) (*genai.Part, error) {
 
 // eventConverter turns ADK session events into AG-UI-shaped
 // agentkit events (Bab 7.2).
+//
+// Streaming semantics (ADK v2.8): with StreamingModeSSE the model
+// yields Partial events carrying text DELTAS, then one final
+// non-partial event carrying the AGGREGATED content, all sharing
+// one event ID (base_flow generateContent). Emitting both verbatim
+// would double the text for a frontend accumulating
+// TEXT_MESSAGE_CONTENT, so the converter tracks the visible text
+// already streamed per event ID and, on the final event, emits
+// only the unseen suffix. Thought parts are never visible text.
+// Function calls are emitted only from final events (partial
+// chunks may carry incomplete args) and deduplicated by call ID.
 type eventConverter struct {
-	openText map[string]bool
+	openText  map[string]bool
+	streamed  map[string]string // event ID -> visible text already emitted from partials
+	seenCalls map[string]bool
+	seenInter map[string]bool
 }
 
 func (c *eventConverter) convert(ev *session.Event) []Event {
 	var out []Event
+	if c.seenInter == nil {
+		c.seenInter = map[string]bool{}
+	}
 	if len(ev.Actions.RequestedToolConfirmations) > 0 {
 		interrupts := map[string]string{}
 		for callID, conf := range ev.Actions.RequestedToolConfirmations {
-			interrupts[callID] = conf.Hint
+			if !c.seenInter[callID] {
+				c.seenInter[callID] = true
+				interrupts[callID] = conf.Hint
+			}
 		}
-		out = append(out, Event{Type: EventInterrupt, Interrupt: interrupts})
+		if len(interrupts) > 0 {
+			out = append(out, Event{Type: EventInterrupt, Interrupt: interrupts})
+		}
 	}
 	if ev.Content == nil {
 		return out
 	}
 	if c.openText == nil {
 		c.openText = map[string]bool{}
+		c.streamed = map[string]string{}
+		c.seenCalls = map[string]bool{}
 	}
+
+	// On the final event, work out the unseen text suffix up
+	// front: final visible text minus what partials delivered.
+	// If the final text does not extend the streamed text
+	// (provider rewrote it), the streamed text stands and
+	// nothing more is emitted — never a duplicate.
+	finalDelta := ""
+	if !ev.Partial {
+		var finalText strings.Builder
+		for _, p := range ev.Content.Parts {
+			if p.Text != "" && !p.Thought {
+				finalText.WriteString(p.Text)
+			}
+		}
+		if rest, ok := strings.CutPrefix(finalText.String(), c.streamed[ev.ID]); ok {
+			finalDelta = rest
+		}
+	}
+
+	textEmitted := false
 	for _, p := range ev.Content.Parts {
 		switch {
-		case p.Text != "":
-			if !c.openText[ev.ID] {
-				out = append(out, Event{Type: EventTextStart, MessageID: ev.ID})
-				c.openText[ev.ID] = true
-			}
-			out = append(out, Event{Type: EventTextContent, MessageID: ev.ID, Text: p.Text})
-			if !ev.Partial {
-				out = append(out, Event{Type: EventTextEnd, MessageID: ev.ID})
-				delete(c.openText, ev.ID)
+		case p.Text != "" && !p.Thought:
+			if ev.Partial {
+				if !c.openText[ev.ID] {
+					out = append(out, Event{Type: EventTextStart, MessageID: ev.ID})
+					c.openText[ev.ID] = true
+				}
+				out = append(out, Event{Type: EventTextContent, MessageID: ev.ID, Text: p.Text})
+				c.streamed[ev.ID] += p.Text
+			} else if !textEmitted {
+				textEmitted = true
+				if finalDelta != "" {
+					if !c.openText[ev.ID] {
+						out = append(out, Event{Type: EventTextStart, MessageID: ev.ID})
+						c.openText[ev.ID] = true
+					}
+					out = append(out, Event{Type: EventTextContent, MessageID: ev.ID, Text: finalDelta})
+				}
 			}
 		case p.FunctionCall != nil:
+			if ev.Partial {
+				continue // incomplete args; the final event carries the call
+			}
+			if p.FunctionCall.ID != "" {
+				if c.seenCalls[p.FunctionCall.ID] {
+					continue
+				}
+				c.seenCalls[p.FunctionCall.ID] = true
+			}
 			out = append(out,
 				Event{Type: EventToolCallStart, ToolCallID: p.FunctionCall.ID, ToolName: p.FunctionCall.Name},
 				Event{Type: EventToolCallArgs, ToolCallID: p.FunctionCall.ID, ToolName: p.FunctionCall.Name, Args: p.FunctionCall.Args},
 				Event{Type: EventToolCallEnd, ToolCallID: p.FunctionCall.ID, ToolName: p.FunctionCall.Name},
 			)
 		case p.FunctionResponse != nil:
+			if ev.Partial {
+				continue
+			}
 			out = append(out, Event{Type: EventToolResult, ToolCallID: p.FunctionResponse.ID, ToolName: p.FunctionResponse.Name, Result: p.FunctionResponse.Response})
+		}
+	}
+	if !ev.Partial {
+		if c.openText[ev.ID] {
+			out = append(out, Event{Type: EventTextEnd, MessageID: ev.ID})
+			delete(c.openText, ev.ID)
+		}
+		// Keep streamed[ev.ID] as a tombstone: event IDs are
+		// unique per model response, and retaining it makes a
+		// repeated final event emit nothing instead of the
+		// full text again. Record what the final delivered so
+		// the suffix math stays exact.
+		if finalDelta != "" {
+			c.streamed[ev.ID] += finalDelta
 		}
 	}
 	return out
