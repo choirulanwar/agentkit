@@ -7,7 +7,9 @@
 // headlessly through Agent.Run. The v0.1 contract was frozen
 // 2026-12-02; v0.2 (2026-12-16) adds host-supplied per-owner
 // agents (AgentSource), per-agent ToolPolicy, and the team/ and
-// schedule/ packages, all additively. See README.md.
+// schedule/ packages, all additively; v0.2.4 adds the deferred
+// tool catalog (Config.DeferredTools, search_tools/describe_tool
+// progressive disclosure). See README.md.
 package agentkit
 
 import (
@@ -28,7 +30,7 @@ import (
 )
 
 // Version is the agentkit module version (semver, Bab 11).
-const Version = "0.2.2"
+const Version = "0.2.4"
 
 // Config configures one Kit. The zero value is usable: Root defaults
 // to ~/.agents and the session store defaults to JSONL files under
@@ -43,6 +45,23 @@ type Config struct {
 	// ExtraTools are host-provided function tools, offered to every
 	// agent as-is (Bab 6.5).
 	ExtraTools []tool.Tool
+	// DeferredTools is the host's full tool catalog beyond the
+	// always-loaded core (v0.2.4). When non-empty, catalog tools
+	// are not declared to the model up front; the agent gets the
+	// search_tools/describe_tool meta tools plus DeferredCore
+	// tools, and catalog tools load into the session on search or
+	// describe (progressive disclosure). ExtraTools keep their
+	// always-loaded behavior unless their name also appears here.
+	// Nil/empty = v0.2.3 behavior, no meta tools. See deferred.go
+	// for the full semantics; appending DeferredToolsGuidance to
+	// ExtraInstruction is recommended.
+	DeferredTools []tool.Tool
+	// DeferredCore names tools (from ExtraTools and/or
+	// DeferredTools) that stay always-loaded when the deferred
+	// catalog is enabled — the small set every turn needs. May be
+	// empty. Ignored when DeferredTools is empty. Names blocked
+	// by an agent's ToolPolicy are not loaded.
+	DeferredCore []string
 	// ExtraInstruction is appended last to every agent's instruction
 	// (Bab 6.1 step 4).
 	ExtraInstruction string

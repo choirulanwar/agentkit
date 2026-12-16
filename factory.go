@@ -362,11 +362,38 @@ func (k *Kit) buildAgent(ctx context.Context, def *AgentDef, skills []Skill, sub
 	// subagents inherit, so a subagent cannot reach a tool its
 	// parent agent is denied.
 	core = filterByPolicy(def.ToolPolicy, core)
-	loose := append(append([]tool.Tool{}, core...), filterByPolicy(def.ToolPolicy, k.cfg.ExtraTools)...)
-
 	confirmProvider := k.approvalProviderFor(def.ToolPolicy)
-	toolsets := []tool.Toolset{
-		tool.WithConfirmation(staticToolset{name: "agentkit-core", tools: loose}, false, confirmProvider),
+
+	// Deferred catalog (v0.2.4): when the host supplies
+	// DeferredTools, the catalog sits behind search_tools /
+	// describe_tool in its own toolset (resolved per model step,
+	// so loaded tools appear on the next step), wrapped in the
+	// same confirmation gate as every other tool source. ExtraTools
+	// outside the catalog stay always-loaded. Without
+	// DeferredTools this is exactly the v0.2.3 assembly.
+	var loose []tool.Tool
+	var toolsets []tool.Toolset
+	var deferredNames []string
+	if len(k.cfg.DeferredTools) > 0 {
+		builtinNames := make([]string, 0, len(core))
+		for _, t := range core {
+			builtinNames = append(builtinNames, t.Name())
+		}
+		cat, alwaysExtra, err := k.buildDeferredCatalog(def, builtinNames)
+		if err != nil {
+			return nil, err
+		}
+		loose = append(append([]tool.Tool{}, core...), alwaysExtra...)
+		toolsets = []tool.Toolset{
+			tool.WithConfirmation(staticToolset{name: "agentkit-core", tools: loose}, false, confirmProvider),
+			tool.WithConfirmation(deferredToolset{cat: cat}, false, confirmProvider),
+		}
+		deferredNames = cat.alwaysLoadedNames()
+	} else {
+		loose = append(append([]tool.Tool{}, core...), filterByPolicy(def.ToolPolicy, k.cfg.ExtraTools)...)
+		toolsets = []tool.Toolset{
+			tool.WithConfirmation(staticToolset{name: "agentkit-core", tools: loose}, false, confirmProvider),
+		}
 	}
 
 	// MCP: global directory, offered to every agent (Bab 6.3).
@@ -414,10 +441,13 @@ func (k *Kit) buildAgent(ctx context.Context, def *AgentDef, skills []Skill, sub
 	if err != nil {
 		return nil, err
 	}
-	names := make([]string, 0, len(loose)+len(subTools))
+	names := make([]string, 0, len(loose)+len(deferredNames)+len(subTools))
 	for _, t := range loose {
 		names = append(names, t.Name())
 	}
+	// Deferred catalog: only the initially offered names (meta +
+	// core); the rest of the catalog loads per session on search.
+	names = append(names, deferredNames...)
 	for _, t := range subTools {
 		names = append(names, t.Name())
 	}

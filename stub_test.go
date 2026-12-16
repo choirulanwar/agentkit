@@ -239,6 +239,17 @@ func (s *stubModel) decide(req *model.LLMRequest) (string, *genai.FunctionCall) 
 		return "feat(test): stub commit message", nil
 	}
 	// Function-response continuations.
+	// Deferred catalog flow (v0.2.4): after search_tools, call the
+	// loaded catalog_echo only if it is actually declared now.
+	if r, ok := functionResponse(req, "catalog_echo"); ok {
+		return "CATALOG_DONE " + r, nil
+	}
+	if _, ok := functionResponse(req, "search_tools"); ok {
+		if _, loaded := req.Tools["catalog_echo"]; loaded {
+			return "", mkCall("catalog_echo", map[string]any{"text": "hi"})
+		}
+		return "CATALOG_NOT_LOADED", nil
+	}
 	if r, ok := functionResponse(req, "use_skill"); ok {
 		if strings.Contains(r, "QUOKKA") {
 			return "SKILL_APPLIED QUOKKA", nil
@@ -309,6 +320,8 @@ func (s *stubModel) decide(req *model.LLMRequest) (string, *genai.FunctionCall) 
 	// Trigger phrases in the last user message.
 	last := lastUserText(req)
 	switch {
+	case strings.Contains(last, "DEFERRED_FLOW"):
+		return "", mkCall("search_tools", map[string]any{"query": "catalog echo"})
 	case strings.Contains(last, "USE_SKILL_LATE"):
 		return "", mkCall("use_skill", map[string]any{"name": "late-skill"})
 	case strings.Contains(last, "USE_SKILL"):

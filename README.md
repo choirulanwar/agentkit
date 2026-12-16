@@ -158,3 +158,61 @@ provider live):
    firing terlewat, mempersist `LastRunAt`, dan tidak refire
    setelah callback error.
 9. Seluruh test v0.1 tetap hijau tanpa dilemahkan.
+
+## v0.2.4 — katalog tool deferred (progressive disclosure)
+
+Untuk host dengan katalog tool besar: `Config.DeferredTools`
+menampung seluruh katalog di luar core, dan tool katalog **tidak**
+dideklarasikan ke model di awal. Agent selalu mendapat dua meta
+tool — `search_tools` dan `describe_tool` — plus tool yang namanya
+disebut di `Config.DeferredCore`; tool katalog baru termuat ke
+session (dan terpanggil langsung dengan namanya, tanpa wrapper
+generik) setelah `search_tools` mencocokkannya atau
+`describe_tool` menyebut namanya. Daftar tool awal tetap kecil
+seberapa pun besar katalognya, dengan ongkos satu langkah search
+sebelum pemakaian pertama sebuah kemampuan. Tanpa
+`DeferredTools`, perilaku identik v0.2.3.
+
+Semantiknya:
+
+- `ExtraTools` tetap always-loaded seperti sebelumnya, kecuali
+  yang namanya juga ada di `DeferredTools`: itu diwakili entri
+  katalognya (deferred, atau always-loaded bila masuk
+  `DeferredCore`) dan tidak ditawarkan dua kali. Nama
+  `DeferredCore` di-resolve ke `DeferredTools` dulu, lalu
+  `ExtraTools`; nama tak dikenal / terblokir policy di-log dan
+  diabaikan.
+- `search_tools{query, limit?}`: pencocokan token/substring
+  case-insensitive atas nama+deskripsi+grup, urutan deterministik
+  (skor turun, nama naik), `limit` default 8 maks 20 — yang
+  dikembalikan sekaligus termuat untuk session itu. Query kosong
+  = overview katalog (hitungan per grup + preview), tidak memuat
+  apa pun. Tool core tidak ikut hasil search (sudah termuat).
+- `describe_tool{name}`: mengembalikan deskripsi + skema input
+  penuh (dari `Declaration()` tool bila ada) dan memuat tool itu.
+  Nama tak dikenal/terblokir = hasil error yang jelas, bukan
+  panic.
+- `ToolPolicy` berlaku penuh ke katalog: tool di luar allowlist
+  tidak bisa dicari, dideskripsikan, dimuat, atau dipanggil —
+  termasuk bila disebut di `DeferredCore`. Tool wajib-approval
+  tetap melewati gerbang konfirmasi HITL yang sama saat benar-benar
+  dipanggil; memuat tool lewat search/describe tidak
+  menjalankannya dan tidak butuh approval. Meta tool sendiri
+  selalu ditawarkan saat katalog aktif (katalog yang bisa mereka
+  jangkau sudah terfilter policy).
+- Tool termuat ter-scope per session (agent+scope+thread),
+  terisolasi antar session konkuren, dan bertahan lintas run
+  dalam thread yang sama selama proses hidup. In-memory saja:
+  restart proses / rebuild assembly me-resetnya dan agent tinggal
+  search lagi. Maks 2048 session per agent dipertahankan (LRU).
+- Label grup opsional via interface `ToolGroup() string`; host
+  yang tool-nya tidak mengimplementasikannya memakai
+  `agentkit.WithToolGroup(tool, "grup")` — jangan membungkus
+  dengan struct yang meng-embed `tool.Tool`, itu menyembunyikan
+  `Declaration`/`Run` dari flow ADK.
+- Panduan untuk model ada di deskripsi meta tool; host juga bisa
+  menempelkan `agentkit.DeferredToolsGuidance` ke instruksi
+  (mis. `ExtraInstruction`) — dianjurkan, tidak diinjeksi
+  otomatis. Tool core bawaan, MCP, dan subagent tidak berubah
+  (tetap always-loaded terfilter policy; subagent tidak mewarisi
+  katalog, sama seperti tidak pernah mewarisi `ExtraTools`).
