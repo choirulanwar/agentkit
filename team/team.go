@@ -1,6 +1,8 @@
 // Package team is agentkit's generic multi-agent room layer
-// (v0.2): several plain agents share one transcript and take turns
-// under simple, deterministic routing. It knows nothing about any
+// (v0.2): several plain agents share one transcript — everyone
+// listens — and speak only when addressed, under simple,
+// deterministic routing with parallel fan-out. It knows nothing
+// about any
 // workflow or domain — members are agent identities plus display
 // names, and what they do is decided by their own instructions and
 // tools.
@@ -80,12 +82,26 @@ var ErrRoomNotFound = errors.New("team: room not found")
 
 // Turn is what a Runner receives for one member's reply.
 type Turn struct {
-	Room       *Room
-	Member     Member
-	Transcript []Message // history before this reply, oldest first
+	Room   *Room
+	Member Member
+	// Transcript is the shared room history before this round,
+	// oldest first. Every member listens: the same snapshot is
+	// context for every turn in a round, parallel members
+	// included.
+	Transcript []Message
 	// Prompt is the newest message that triggered this turn (the
-	// user message, or the previous member's reply on handoff).
+	// user message, or the previous round's replies on handoff).
 	Prompt string
+	// CoordinatorRouting marks the coordinator's opening turn for
+	// a user message that mentioned nobody: the coordinator
+	// decides who works — itself alone, several members in
+	// parallel (mention each with its assignment), or one member
+	// as a sequential handoff.
+	CoordinatorRouting bool
+	// Synthesis marks the coordinator's closing turn after a
+	// delegation it made has completed: report/synthesize for the
+	// user. Mentions in a synthesis reply do not delegate further.
+	Synthesis bool
 }
 
 // Reply is one member's answer. HandoffTo optionally names the
@@ -109,10 +125,18 @@ type RunnerFunc func(ctx context.Context, turn Turn) (Reply, error)
 // Run calls f.
 func (f RunnerFunc) Run(ctx context.Context, turn Turn) (Reply, error) { return f(ctx, turn) }
 
+// DefaultMaxParallel bounds concurrent member turns in one
+// fan-out round when Engine.MaxParallel is zero. Bounded on
+// purpose: unbounded fan-out is a provider 429 storm.
+const DefaultMaxParallel = 4
+
 // Engine drives room conversations over a Store and a Runner.
 type Engine struct {
 	Store  Store
 	Runner Runner
+	// MaxParallel bounds concurrent member turns per round.
+	// Zero = DefaultMaxParallel; 1 = fully sequential.
+	MaxParallel int
 	// Now supplies timestamps; nil = time.Now.
 	Now func() time.Time
 }
@@ -125,21 +149,39 @@ func (e *Engine) now() time.Time {
 }
 
 // Run appends the user message to the room transcript, then lets
-// members reply under the routing rules, appending each reply.
-// It returns the messages appended by this call (user message
-// first, then replies in speaking order).
+// members reply in rounds, appending each reply as it completes
+// (transcript order is completion order). It returns the messages
+// appended by this call (user message first).
 //
-// Routing, in order:
-//  1. Members @mentioned in the user message speak, in mention
-//     order, each at most once from the initial queue.
-//  2. Else the coordinator member speaks.
-//  3. Else every member speaks once, in room order.
+// Addressing model — everyone listens (the shared transcript is
+// every member's context), but speaking is addressed, never
+// everyone-by-default noise:
 //
-// After each reply, a handoff (Reply.HandoffTo, or an @mention of
-// another member in the reply text) queues that member next,
-// ahead of the initial queue. The run stops when the queue empties
-// or MaxTurns replies have been produced, whichever comes first —
-// handoff loops can never run away.
+//  1. Members @mentioned in the user message respond — exactly
+//     those, in parallel when several, bypassing the coordinator.
+//  2. Else the coordinator routes alone first: it may answer
+//     itself (simple question, no mentions), delegate to several
+//     members at once (mention each with its assignment — they
+//     run in parallel), or hand off to one member (sequential
+//     when a dependency exists). Its reply is the visible
+//     assignment. When a delegation completes and nobody else is
+//     queued, the coordinator gets one synthesis turn to report.
+//  3. Else (no coordinator) every member speaks once, in
+//     parallel, in room order.
+//
+// After each round, handoffs (Reply.HandoffTo, or @mentions of
+// other members in reply text) form the next round, deduplicated;
+// several targets run in parallel, one target is a sequential
+// handoff. Unassigned members stay silent. The run stops when a
+// round produces no handoffs or MaxTurns replies have been
+// produced, whichever comes first — handoff loops can never run
+// away, and MaxTurns counts every member turn, parallel or not.
+//
+// A member error (including a HITL approval interrupt surfaced by
+// the Runner) does not deadlock its round: parallel members run
+// to completion and their replies are appended, then Run returns
+// the first error and no further rounds happen. Context
+// cancellation reaches every in-flight member turn at once.
 func (e *Engine) Run(ctx context.Context, roomID, userText string) ([]Message, error) {
 	if e.Store == nil || e.Runner == nil {
 		return nil, fmt.Errorf("team: Engine needs both Store and Runner")
@@ -155,6 +197,17 @@ func (e *Engine) Run(ctx context.Context, roomID, userText string) ([]Message, e
 	if maxTurns <= 0 {
 		maxTurns = DefaultMaxTurns
 	}
+	maxParallel := e.MaxParallel
+	if maxParallel <= 0 {
+		maxParallel = DefaultMaxParallel
+	}
+	var coordinator *Member
+	for i := range room.Members {
+		if room.Members[i].Coordinator {
+			coordinator = &room.Members[i]
+			break
+		}
+	}
 
 	userMsg, err := e.Store.Append(ctx, Message{
 		RoomID: roomID, Author: AuthorUser, Text: userText, CreatedAt: e.now(),
@@ -165,36 +218,129 @@ func (e *Engine) Run(ctx context.Context, roomID, userText string) ([]Message, e
 	appended := []Message{userMsg}
 
 	queue := initialQueue(room, userText)
+	// The coordinator routes only when nobody was mentioned.
+	routing := coordinator != nil && len(queue) == 1 && queue[0].Name == coordinator.Name &&
+		len(Mentions(room, userText)) == 0
 	prompt := userText
-	for turns := 0; len(queue) > 0 && turns < maxTurns; turns++ {
-		member := queue[0]
-		queue = queue[1:]
-
+	turns := 0
+	pendingSynthesis := false
+	synthesis := false
+	for len(queue) > 0 && turns < maxTurns {
+		batch := queue
+		if remaining := maxTurns - turns; len(batch) > remaining {
+			batch = batch[:remaining]
+		}
 		transcript, err := e.Store.Transcript(ctx, roomID, 0)
 		if err != nil {
 			return appended, err
 		}
-		reply, err := e.Runner.Run(ctx, Turn{
-			Room: room, Member: member, Transcript: transcript, Prompt: prompt,
-		})
-		if err != nil {
-			return appended, fmt.Errorf("team: member %q turn: %w", member.Name, err)
-		}
-		msg, err := e.Store.Append(ctx, Message{
-			RoomID: roomID, Author: member.Name, AgentID: member.AgentID,
-			Text: reply.Text, CreatedAt: e.now(),
-		})
-		if err != nil {
-			return appended, err
-		}
-		appended = append(appended, msg)
-		prompt = reply.Text
+		results := e.runRound(ctx, room, batch, transcript, prompt, routing, synthesis, maxParallel)
+		turns += len(batch)
+		routing = false
 
-		if next, ok := handoffTarget(room, member, reply); ok {
-			queue = append([]Member{next}, queue...)
+		var firstErr error
+		var next []Member
+		seenNext := map[string]bool{}
+		var roundTexts []string
+		coordinatorDelegated := false
+		coordinatorSpoke := false
+		for _, res := range results {
+			if res.err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("team: member %q turn: %w", res.member.Name, res.err)
+				}
+				continue
+			}
+			msg, err := e.Store.Append(ctx, Message{
+				RoomID: roomID, Author: res.member.Name, AgentID: res.member.AgentID,
+				Text: res.reply.Text, CreatedAt: e.now(),
+			})
+			if err != nil {
+				return appended, err
+			}
+			appended = append(appended, msg)
+			roundTexts = append(roundTexts, res.member.Name+": "+res.reply.Text)
+			if coordinator != nil && res.member.Name == coordinator.Name {
+				coordinatorSpoke = true
+			}
+			if synthesis {
+				continue // synthesis never delegates further
+			}
+			for _, target := range handoffTargets(room, res.member, res.reply) {
+				if coordinator != nil && res.member.Name == coordinator.Name {
+					coordinatorDelegated = true
+				}
+				if !seenNext[target.Name] {
+					seenNext[target.Name] = true
+					next = append(next, target)
+				}
+			}
+		}
+		if firstErr != nil {
+			return appended, firstErr
+		}
+		if coordinatorDelegated {
+			pendingSynthesis = true
+		} else if coordinatorSpoke && !synthesis {
+			// The coordinator answered a handoff itself; that
+			// reply is its report, no extra synthesis turn.
+			pendingSynthesis = false
+		}
+		synthesis = false
+		if len(next) == 0 && pendingSynthesis && coordinator != nil && turns < maxTurns {
+			pendingSynthesis = false
+			synthesis = true
+			next = []Member{*coordinator}
+		}
+		queue = next
+		if len(roundTexts) > 0 {
+			prompt = strings.Join(roundTexts, "\n")
 		}
 	}
 	return appended, nil
+}
+
+type roundResult struct {
+	member Member
+	reply  Reply
+	err    error
+}
+
+// runRound executes one batch of member turns concurrently
+// (bounded by maxParallel), all against the same transcript
+// snapshot, and returns results in completion order.
+func (e *Engine) runRound(ctx context.Context, room *Room, batch []Member, transcript []Message, prompt string, routing, synthesis bool, maxParallel int) []roundResult {
+	results := make(chan roundResult, len(batch))
+	sem := make(chan struct{}, maxParallel)
+	var wg sync.WaitGroup
+	for _, member := range batch {
+		wg.Add(1)
+		go func(member Member) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results <- roundResult{member: member, err: ctx.Err()}
+				return
+			}
+			reply, err := e.Runner.Run(ctx, Turn{
+				Room: room, Member: member, Transcript: transcript, Prompt: prompt,
+				CoordinatorRouting: routing && member.Coordinator,
+				Synthesis:          synthesis && member.Coordinator,
+			})
+			results <- roundResult{member: member, reply: reply, err: err}
+		}(member)
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+	out := make([]roundResult, 0, len(batch))
+	for res := range results {
+		out = append(out, res)
+	}
+	return out
 }
 
 // initialQueue picks the first speakers for a user message:
@@ -211,22 +357,29 @@ func initialQueue(room *Room, userText string) []Member {
 	return append([]Member(nil), room.Members...)
 }
 
-// handoffTarget resolves a reply's handoff: explicit HandoffTo
-// first, else the first @mention of another member in the text.
-// Self-handoffs are ignored.
-func handoffTarget(room *Room, from Member, reply Reply) (Member, bool) {
-	if reply.HandoffTo != "" {
-		if m, ok := memberByName(room, reply.HandoffTo); ok && m.Name != from.Name {
-			return m, true
+// handoffTargets resolves a reply's handoffs: explicit
+// HandoffTo plus every @mention of another member in the text,
+// deduplicated in mention order. Self-handoffs are ignored.
+// Several targets fan out in parallel next round; one target is
+// a sequential handoff.
+func handoffTargets(room *Room, from Member, reply Reply) []Member {
+	var out []Member
+	seen := map[string]bool{}
+	add := func(m Member) {
+		if m.Name != from.Name && !seen[m.Name] {
+			seen[m.Name] = true
+			out = append(out, m)
 		}
-		return Member{}, false
+	}
+	if reply.HandoffTo != "" {
+		if m, ok := memberByName(room, reply.HandoffTo); ok {
+			add(m)
+		}
 	}
 	for _, m := range Mentions(room, reply.Text) {
-		if m.Name != from.Name {
-			return m, true
-		}
+		add(m)
 	}
-	return Member{}, false
+	return out
 }
 
 func memberByName(room *Room, name string) (Member, bool) {
