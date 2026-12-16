@@ -71,7 +71,7 @@ func teamPrompt(turn team.Turn) string {
 			"- Work with a dependency: mention only the first member; they hand off when done.\n" +
 			"Keep the assignment brief and visible. Do not do delegated work yourself, and do not mention members who are not needed — unassigned members stay silent. When the delegation finishes you will get a final turn to synthesize and report.\n")
 	default:
-		b.WriteString("You were addressed directly or assigned this work. Do your part and reply as yourself, briefly and directly. Mention another member like @Name only to hand work to them (several mentions run in parallel; one mention is a sequential handoff). Do not mention the coordinator just to report completion — reporting is handled for you.\n")
+		b.WriteString("You were addressed directly or assigned this work. Do your part and reply as yourself, briefly and directly. Other members may be working in parallel on their own parts — do not mention teammates who were already addressed or have already spoken; naming them does not help and must not restart their work. Mention another member like @Name only for a real handoff to someone who has not spoken yet and whose work yours depends on next (several mentions run in parallel; one mention is a sequential handoff). Do not mention the coordinator just to report completion — reporting is handled for you.\n")
 	}
 	b.WriteString("\nTranscript so far:\n")
 	transcript := turn.Transcript

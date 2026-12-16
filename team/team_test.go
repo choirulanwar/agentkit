@@ -423,3 +423,60 @@ func TestMemberErrorKeepsParallelReplies(t *testing.T) {
 		t.Fatalf("transcript = %v", authors(transcript))
 	}
 }
+
+// Live 2026-12-16 duplicate: user mentioned @Alpha @Beta, both
+// answered in parallel, Alpha's reply re-mentioned @Beta — Beta
+// must not speak again and Alpha must not get a summary turn.
+func TestReMentionOfSpokenMemberNoExtraTurn(t *testing.T) {
+	eng, _ := engine(t, room(8), func(ctx context.Context, turn team.Turn) (team.Reply, error) {
+		switch turn.Member.Name {
+		case "Alpha":
+			return team.Reply{Text: "bagian saya beres, @Beta lanjutkan bagianmu"}, nil
+		case "Beta":
+			return team.Reply{Text: "bagian saya juga beres, terima kasih @Alpha"}, nil
+		}
+		return team.Reply{Text: "gamma ikut"}, nil
+	})
+	msgs, err := eng.Run(context.Background(), "r1", "@Alpha @Beta kerjakan bareng")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := authors(msgs)
+	if len(got) != 3 || got[0] != "user" {
+		t.Fatalf("sequence = %v, want user + exactly Alpha,Beta once each", got)
+	}
+	counts := map[string]int{}
+	for _, name := range got[1:] {
+		counts[name]++
+	}
+	if counts["Alpha"] != 1 || counts["Beta"] != 1 || counts["Gamma"] != 0 {
+		t.Fatalf("counts = %v, want Alpha,Beta once, Gamma silent", counts)
+	}
+}
+
+// Dedupe must not break a genuine handoff to a member who has
+// not spoken yet, nor the coordinator synthesis after delegation
+// (covered by TestCoordinatorDelegationFanOutAndSynthesis and
+// TestSequentialHandoffChain; here the handoff target also
+// re-mentions an already-spoken member).
+func TestHandoffToUnspokenStillWorksDespiteReMention(t *testing.T) {
+	eng, _ := engine(t, room(8), func(ctx context.Context, turn team.Turn) (team.Reply, error) {
+		switch {
+		case turn.Synthesis:
+			return team.Reply{Text: "ringkasan akhir"}, nil
+		case turn.Member.Name == "Alpha":
+			return team.Reply{Text: "@Beta mulai"}, nil
+		case turn.Member.Name == "Beta":
+			return team.Reply{Text: "riset beres @Alpha, @Gamma lanjutkan"}, nil
+		default:
+			return team.Reply{Text: "caption beres, @Beta terima kasih"}, nil
+		}
+	})
+	msgs, err := eng.Run(context.Background(), "r1", "buat konten")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(authors(msgs), ","); got != "user,Alpha,Beta,Gamma,Alpha" {
+		t.Fatalf("sequence = %s, want user,Alpha,Beta,Gamma,Alpha(synthesis)", got)
+	}
+}

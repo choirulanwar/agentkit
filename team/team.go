@@ -172,7 +172,12 @@ func (e *Engine) now() time.Time {
 // After each round, handoffs (Reply.HandoffTo, or @mentions of
 // other members in reply text) form the next round, deduplicated;
 // several targets run in parallel, one target is a sequential
-// handoff. Unassigned members stay silent. The run stops when a
+// handoff. A member who already spoke in this run is never
+// re-queued by a mention — directly-mentioned members answering
+// in parallel routinely name each other, and that must not spawn
+// duplicate turns (the one exception is the coordinator's
+// synthesis turn after its own delegation). Unassigned members
+// stay silent. The run stops when a
 // round produces no handoffs or MaxTurns replies have been
 // produced, whichever comes first — handoff loops can never run
 // away, and MaxTurns counts every member turn, parallel or not.
@@ -225,10 +230,22 @@ func (e *Engine) Run(ctx context.Context, roomID, userText string) ([]Message, e
 	turns := 0
 	pendingSynthesis := false
 	synthesis := false
+	// spoken tracks every member who already had a turn in this
+	// run. Mentions of them in later replies are references, not
+	// new assignments — re-queueing them produced duplicate
+	// turns when parallel members named each other (live
+	// 2026-12-16: @Alfa @Beta both answered, Alfa's reply
+	// re-mentioned @Beta, Beta spoke again, Alfa summarized).
+	// The coordinator synthesis turn is exempt: it is queued by
+	// the engine itself below, never by a mention.
+	spoken := map[string]bool{}
 	for len(queue) > 0 && turns < maxTurns {
 		batch := queue
 		if remaining := maxTurns - turns; len(batch) > remaining {
 			batch = batch[:remaining]
+		}
+		for _, m := range batch {
+			spoken[m.Name] = true
 		}
 		transcript, err := e.Store.Transcript(ctx, roomID, 0)
 		if err != nil {
@@ -236,6 +253,7 @@ func (e *Engine) Run(ctx context.Context, roomID, userText string) ([]Message, e
 		}
 		results := e.runRound(ctx, room, batch, transcript, prompt, routing, synthesis, maxParallel)
 		turns += len(batch)
+		wasRouting := routing
 		routing = false
 
 		var firstErr error
@@ -267,7 +285,10 @@ func (e *Engine) Run(ctx context.Context, roomID, userText string) ([]Message, e
 				continue // synthesis never delegates further
 			}
 			for _, target := range handoffTargets(room, res.member, res.reply) {
-				if coordinator != nil && res.member.Name == coordinator.Name {
+				if spoken[target.Name] {
+					continue // already spoke this run: reference, not a new turn
+				}
+				if coordinator != nil && res.member.Name == coordinator.Name && wasRouting {
 					coordinatorDelegated = true
 				}
 				if !seenNext[target.Name] {
