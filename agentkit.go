@@ -9,7 +9,8 @@
 // agents (AgentSource), per-agent ToolPolicy, and the team/ and
 // schedule/ packages, all additively; v0.2.4 adds the deferred
 // tool catalog (Config.DeferredTools, search_tools/describe_tool
-// progressive disclosure). See README.md.
+// progressive disclosure); v0.2.5 adds inbound MCP prompt
+// discovery (MCPDirectory.Prompts/GetPrompt). See README.md.
 package agentkit
 
 import (
@@ -30,7 +31,7 @@ import (
 )
 
 // Version is the agentkit module version (semver, Bab 11).
-const Version = "0.2.4"
+const Version = "0.2.5"
 
 // Config configures one Kit. The zero value is usable: Root defaults
 // to ~/.agents and the session store defaults to JSONL files under
@@ -288,6 +289,19 @@ func (k *Kit) Skills() []Skill {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	return append([]Skill(nil), k.skills...)
+}
+
+// MCPDirectory returns the global MCP directory as of the last
+// reload (Bab 3.3), e.g. to list or expand server prompts via
+// MCPDirectory.Prompts/GetPrompt (v0.2.5). The directory is a
+// snapshot: reload replaces it wholesale and never mutates it, so
+// the returned value is safe to keep and use concurrently. A host
+// that needs mcp.json edits picked up outside a run should call
+// LoadMCPDirectory on the root itself.
+func (k *Kit) MCPDirectory() *MCPDirectory {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.mcp
 }
 
 // Close releases resources held by the Kit: it kills any bash

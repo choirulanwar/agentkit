@@ -216,3 +216,51 @@ Semantiknya:
   otomatis. Tool core bawaan, MCP, dan subagent tidak berubah
   (tetap always-loaded terfilter policy; subagent tidak mewarisi
   katalog, sama seperti tidak pernah mewarisi `ExtraTools`).
+
+## v0.2.5 — prompt MCP masuk (discovery + expand)
+
+Server MCP di directory global (`mcp.json`) kini tidak hanya
+menyumbang tool: prompt yang ditawarkannya (`prompts/list` /
+`prompts/get`, mis. `/short-drama` dari server MCP Higgsfield)
+bisa ditemukan dan di-expand host, misalnya untuk menu slash.
+API-nya di `MCPDirectory` — ambil dari `Kit.MCPDirectory()`
+(snapshot reload terakhir) atau `LoadMCPDirectory(root)` untuk
+bacaan segar:
+
+```go
+prompts, statuses := dir.Prompts(ctx) // []MCPPrompt, []MCPStatus
+messages, err := dir.GetPrompt(ctx, "higgsfield", "short-drama",
+    map[string]string{"topic": "kucing hilang"})
+```
+
+Semantiknya:
+
+- `Prompts` men-dial tiap server segar (sekuensial, terikat 15
+  detik per server seperti probe tool; tidak ada cache client —
+  host yang membuka menu sebaiknya men-cache hasilnya dengan
+  TTL), mengikuti paginasi `prompts/list`, dan mengembalikan
+  prompt tergrup per server urut directory, terurut nama di dalam
+  server. Tiap `MCPPrompt` membawa nama server, nama prompt,
+  deskripsi, dan argumennya (`Name`/`Description`/`Required`).
+- Isolasi kegagalan: server mati/error menyumbang nol prompt dan
+  satu `MCPStatus` ber-`Err` (field `PromptCount`/`Prompts`
+  terisi untuk yang berhasil), tidak pernah menggagalkan
+  keseluruhan panggilan. Server tanpa kapabilitas prompts =
+  kosong, bukan error. Paginasi yang putus di tengah
+  mengembalikan prompt yang sudah terkumpul plus `Err` penanda
+  daftar mungkin tidak lengkap.
+- `GetPrompt` menjalankan `prompts/get` dengan argumen dan
+  me-render pesan ke teks (`MCPPromptMessage{Role, Text}`):
+  konten teks apa adanya; konten non-teks jadi placeholder
+  singkat yang menyebut yang dihilangkan, mis.
+  `[image content omitted (image/png)]`,
+  `[embedded resource omitted: <uri>]` (teks resource sengaja
+  tidak di-inline). Server tak dikenal, server tanpa kapabilitas
+  prompts, prompt tak dikenal, dan argumen wajib yang hilang
+  semuanya error yang jelas.
+- **Keamanan:** isi prompt adalah instruksi pihak ketiga dari
+  server MCP, bukan dari user/host. Host hanya boleh
+  meng-expand prompt atas invokasi eksplisit user (user memilih
+  dari menu dan mengisi argumennya) dan tidak pernah menyuntik
+  teks prompt ke percakapan atas inisiatif sendiri.
+- Perilaku tool MCP tidak berubah.

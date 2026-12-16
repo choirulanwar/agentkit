@@ -132,12 +132,18 @@ func (t headerRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(r)
 }
 
-// MCPStatus reports the outcome of building one server's toolset.
+// MCPStatus reports the outcome of probing one server. The tool
+// fields are filled by toolset assembly, the prompt fields by
+// MCPDirectory.Prompts; the other pair stays zero. Err is set when
+// the server could not be reached or probed — for Prompts it may
+// accompany a partial prompt list (see Prompts).
 type MCPStatus struct {
-	Name      string
-	ToolCount int
-	Tools     []string
-	Err       error
+	Name        string
+	ToolCount   int
+	Tools       []string
+	PromptCount int
+	Prompts     []string
+	Err         error
 }
 
 // ToolNamePrefix sanitizes a server name into the mcptoolset prefix;
@@ -181,20 +187,39 @@ func (d *MCPDirectory) buildMCPToolsets(ctx context.Context) ([]tool.Toolset, []
 	return toolsets, statuses
 }
 
-// probeMCPTools connects with a raw MCP client and lists tool
-// names, bounded at 15s per server.
-func probeMCPTools(ctx context.Context, srv MCPServerDef) ([]string, error) {
+// mcpDialTimeout bounds one probe/prompt connection (connect plus
+// the request(s) on it) so a dead server cannot hang assembly or a
+// host's prompt menu. It only ever shortens the caller's deadline.
+const mcpDialTimeout = 15 * time.Second
+
+// dialMCP connects a raw MCP client to one server, bounded by
+// mcpDialTimeout. The caller closes the session and calls cancel.
+// There is no client cache: each probe/prompt call dials fresh,
+// exactly like the tool probe always has; hosts that call often
+// cache results (e.g. the prompt list) themselves.
+func dialMCP(ctx context.Context, srv MCPServerDef) (*mcp.ClientSession, context.Context, context.CancelFunc, error) {
 	tr, err := srv.transport()
 	if err != nil {
-		return nil, err
+		return nil, ctx, func() {}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
+	ctx, cancel := context.WithTimeout(ctx, mcpDialTimeout)
 	client := mcp.NewClient(&mcp.Implementation{Name: "agentkit-probe", Version: Version}, nil)
 	session, err := client.Connect(ctx, tr, nil)
 	if err != nil {
+		cancel()
+		return nil, ctx, func() {}, err
+	}
+	return session, ctx, cancel, nil
+}
+
+// probeMCPTools connects with a raw MCP client and lists tool
+// names, bounded at 15s per server.
+func probeMCPTools(ctx context.Context, srv MCPServerDef) ([]string, error) {
+	session, ctx, cancel, err := dialMCP(ctx, srv)
+	if err != nil {
 		return nil, err
 	}
+	defer cancel()
 	defer session.Close()
 	res, err := session.ListTools(ctx, nil)
 	if err != nil {
